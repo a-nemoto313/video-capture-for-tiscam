@@ -26,9 +26,11 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.new_sink = Mock(spec=ic4.SnapSink)
 
         self.exposure = SimpleNamespace(minimum=20.0, maximum=10000.0, value=100.0)
+        self.gain = SimpleNamespace(minimum=0.0, maximum=24.0, value=1.0)
         self.properties = self.grabber.device_property_map
         self.properties.get_value_str.return_value = "Continuous"
-        self.properties.find_float.return_value = self.exposure
+        camera_values = {ic4.PropId.EXPOSURE_TIME: self.exposure, ic4.PropId.GAIN: self.gain}
+        self.properties.find_float.side_effect = camera_values.__getitem__
 
         patches = ExitStack()
         self.addCleanup(patches.close)
@@ -119,6 +121,148 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.assertEqual(self.exposure.value, 5000.0)
         self.grabber.stream_stop.assert_not_called()
         self.grabber.stream_setup.assert_called_once_with(self.original_sink)
+
+    def test_exposure_uses_legacy_boolean_auto_mode_and_writes_seconds(self):
+        def find_exposure(name):
+            if name == ic4.PropId.EXPOSURE_TIME:
+                raise ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, name)
+            self.assertEqual(name, "Exposure")
+            return legacy_exposure
+
+        legacy_exposure = SimpleNamespace(minimum=0.001, maximum=0.2, value=0.002)
+        self.properties.find_float.side_effect = find_exposure
+        self.properties.get_value_str.side_effect = ic4.IC4Exception(
+            ic4.ErrorCode.GenICamFeatureNotFound, "ExposureAuto"
+        )
+        self.properties.get_value_bool.return_value = True
+        camera = MyVideoCapture()
+
+        camera.set_exposure_ms(5.0)
+
+        self.properties.get_value_bool.assert_called_once_with("Exposure_Auto")
+        self.properties.set_value.assert_called_once_with("Exposure_Auto", False)
+        self.assertAlmostEqual(legacy_exposure.value, 0.005)
+        self.assertEqual(self.gain.value, 1.0)
+
+    def test_exposure_uses_legacy_auto_mode_with_standard_time_node(self):
+        self.properties.get_value_str.side_effect = ic4.IC4Exception(
+            ic4.ErrorCode.GenICamFeatureNotFound, "ExposureAuto"
+        )
+        self.properties.get_value_bool.return_value = True
+        camera = MyVideoCapture()
+
+        camera.set_exposure_ms(5.0)
+
+        self.properties.set_value.assert_called_once_with("Exposure_Auto", False)
+        self.properties.find_float.assert_called_once_with(ic4.PropId.EXPOSURE_TIME)
+        self.assertEqual(self.exposure.value, 5000.0)
+
+    def test_gain_and_exposure_can_be_changed_independently(self):
+        camera = MyVideoCapture()
+        camera.set_gain(6.0)
+
+        self.assertEqual(self.gain.value, 6.0)
+        self.assertEqual(self.exposure.value, 100.0)
+        self.properties.get_value_str.assert_called_once_with(ic4.PropId.GAIN_AUTO)
+        self.properties.set_value.assert_called_once_with(ic4.PropId.GAIN_AUTO, "Off")
+
+        camera.set_exposure_ms(5.0)
+
+        self.assertEqual(self.gain.value, 6.0)
+        self.assertEqual(self.exposure.value, 5000.0)
+        self.assertEqual(
+            self.properties.set_value.call_args_list,
+            [call(ic4.PropId.GAIN_AUTO, "Off"), call(ic4.PropId.EXPOSURE_AUTO, "Off")],
+        )
+        self.grabber.stream_stop.assert_not_called()
+        self.grabber.stream_setup.assert_called_once_with(self.original_sink)
+
+    def test_gain_can_be_applied_before_restarting_the_stream(self):
+        def stop_stream():
+            self.assertEqual(self.gain.value, 1.0)
+
+        def start_stream(sink):
+            self.grabber.stream_stop.assert_called_once()
+            self.assertEqual(self.gain.value, 6.0)
+            self.assertEqual(self.exposure.value, 100.0)
+            self.assertIs(sink, self.new_sink)
+
+        camera = MyVideoCapture()
+        self.grabber.stream_stop.side_effect = stop_stream
+        self.grabber.stream_setup.side_effect = start_stream
+        camera.set_gain(6.0, restart_stream=True)
+
+        self.properties.set_value.assert_called_once_with(ic4.PropId.GAIN_AUTO, "Off")
+        self.assertEqual(self.grabber.stream_setup.call_args_list, [call(self.original_sink), call(self.new_sink)])
+
+    def test_out_of_range_gain_restores_its_previous_auto_mode(self):
+        camera = MyVideoCapture()
+        self.properties.get_value_str.return_value = "Once"
+
+        with self.assertRaisesRegex(ValueError, "ゲインは 0～24"):
+            camera.set_gain(30.0)
+
+        self.assertEqual(self.gain.value, 1.0)
+        self.assertEqual(
+            self.properties.set_value.call_args_list,
+            [call(ic4.PropId.GAIN_AUTO, "Off"), call(ic4.PropId.GAIN_AUTO, "Once")],
+        )
+
+    def test_gain_disables_the_legacy_boolean_auto_mode(self):
+        self.properties.get_value_str.side_effect = ic4.IC4Exception(
+            ic4.ErrorCode.GenICamFeatureNotFound, "GainAuto"
+        )
+        self.properties.get_value_bool.return_value = True
+        camera = MyVideoCapture()
+
+        camera.set_gain(6.0)
+
+        self.properties.get_value_bool.assert_called_once_with("Gain_Auto")
+        self.properties.set_value.assert_called_once_with("Gain_Auto", False)
+        self.assertEqual(self.gain.value, 6.0)
+        self.assertEqual(self.exposure.value, 100.0)
+
+    def test_gain_uses_integer_node_after_float_type_mismatch(self):
+        integer_gain = Mock(spec=ic4.PropInteger, minimum=0, maximum=24, value=1)
+        self.properties.find_float.side_effect = ic4.IC4Exception(ic4.ErrorCode.GenICamTypeMismatch, "Gain")
+        self.properties.find_integer.return_value = integer_gain
+        camera = MyVideoCapture()
+
+        camera.set_gain(6.0)
+
+        self.properties.find_integer.assert_called_once_with(ic4.PropId.GAIN)
+        self.assertIs(type(integer_gain.value), int)
+        self.assertEqual(integer_gain.value, 6)
+        self.assertEqual(self.exposure.value, 100.0)
+
+    def test_fractional_gain_is_rejected_for_integer_node(self):
+        integer_gain = Mock(spec=ic4.PropInteger, minimum=0, maximum=24, value=1)
+        self.properties.find_float.side_effect = ic4.IC4Exception(ic4.ErrorCode.GenICamTypeMismatch, "Gain")
+        self.properties.find_integer.return_value = integer_gain
+        camera = MyVideoCapture()
+
+        with self.assertRaisesRegex(ValueError, "ゲインは整数"):
+            camera.set_gain(6.5)
+
+        self.assertEqual(integer_gain.value, 1)
+        self.assertEqual(
+            self.properties.set_value.call_args_list,
+            [call(ic4.PropId.GAIN_AUTO, "Off"), call(ic4.PropId.GAIN_AUTO, "Continuous")],
+        )
+
+    def test_gain_without_auto_features_leaves_auto_properties_alone(self):
+        self.properties.get_value_str.side_effect = ic4.IC4Exception(
+            ic4.ErrorCode.GenICamFeatureNotFound, "GainAuto"
+        )
+        self.properties.get_value_bool.side_effect = ic4.IC4Exception(
+            ic4.ErrorCode.GenICamFeatureNotFound, "Gain_Auto"
+        )
+        camera = MyVideoCapture()
+
+        camera.set_gain(6.0)
+
+        self.properties.set_value.assert_not_called()
+        self.assertEqual(self.gain.value, 6.0)
 
     def test_exposure_restart_discards_frames_from_original_stream(self):
         def stop_stream():
@@ -236,7 +380,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             camera.release()
             reader.join(timeout=2)
 
-    def test_auto_reconnect_waits_for_original_camera_and_uses_latest_exposure(self):
+    def test_auto_reconnect_waits_for_original_camera_and_uses_latest_exposure_and_gain(self):
         def find_available_devices():
             if original_camera_returned.is_set():
                 return [other_camera, self.device]
@@ -246,7 +390,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         def restore_state(state):
             self.grabber.is_device_open = True
             self.grabber.is_device_valid = True
-            self.exposure.value = float(state.decode())
+            self.exposure.value, self.gain.value = map(float, state.decode().split(","))
 
         original_camera_returned = Event()
         waiting_for_target = Event()
@@ -254,14 +398,18 @@ class MyVideoCaptureTest(unittest.TestCase):
         other_camera = SimpleNamespace(unique_name="camera-b")
         reconnected_sink = SimpleNamespace(output_image_type=SimpleNamespace(width=640))
         self.snap_sink.side_effect = [self.original_sink, self.new_sink, reconnected_sink]
-        self.grabber.device_save_state.side_effect = lambda: bytearray(str(self.exposure.value), "ascii")
+        self.grabber.device_save_state.side_effect = lambda: bytearray(
+            f"{self.exposure.value},{self.gain.value}", "ascii"
+        )
         self.grabber.device_open_from_state.side_effect = restore_state
 
         camera = MyVideoCapture(auto_reconnect=True)
         self.addCleanup(camera.release)
         camera.set_exposure_ms(3.0)
         camera.set_exposure_ms(5.0, restart_stream=True)
+        camera.set_gain(6.0)
         self.exposure.value = 100.0
+        self.gain.value = 1.0
 
         self.grabber.stream_setup.side_effect = lambda _sink: stream_restarted.set()
         self.devices.side_effect = find_available_devices
@@ -277,7 +425,8 @@ class MyVideoCaptureTest(unittest.TestCase):
         # width はストリームの再開と同じロックを使う。
         self.assertEqual(camera.width, 640)
         self.assertEqual(self.exposure.value, 5000.0)
-        self.grabber.device_open_from_state.assert_called_once_with(bytearray(b"5000.0"))
+        self.assertEqual(self.gain.value, 6.0)
+        self.grabber.device_open_from_state.assert_called_once_with(bytearray(b"5000.0,6.0"))
         self.grabber.stream_setup.assert_called_with(reconnected_sink)
         self.original_sink.snap_single.assert_not_called()
 

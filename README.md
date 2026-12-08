@@ -82,6 +82,9 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 - `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を表示できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
 - `cap.set_exposure_ms(5.0)` で撮影を続けたまま自動露光を解除し、手動露光を 5 ms に設定します。
 - `cap.set_exposure_ms(5.0, restart_stream=True)` は撮影を停止して露光を変更し、新しいストリームで再開します。続く `cap.read(timeout_ms=1000)` は再開後のフレームを待ちます。外部トリガーを使う場合はフレームの取得にトリガーが必要です。
+- DirectShow の `Exposure_Auto` と `Exposure` を使う機種も、`set_exposure_ms()` の引数はミリ秒です。
+- `cap.set_gain(6.0)` で撮影を続けたまま自動ゲインを解除し、手動ゲインを設定します。値の単位はカメラが公開する `Gain` プロパティに従います。dB の機種では `6.0` は 6 dB です。`cap.set_gain(6.0, restart_stream=True)` で撮影を一時停止してから変更できます。露光とゲインはそれぞれ必要なときに変更できます。
+- `Gain` が整数型の機種では整数値を指定します。
 - `cap.save_properties("camera_config.json")` でカメラの識別情報と設定を保存します。`MyVideoCapture(config_file_path="camera_config.json")` または `cap.load_properties("camera_config.json")` で、保存されたカメラと設定を復元します。
 
 IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。

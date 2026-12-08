@@ -11,6 +11,7 @@ import imagingcontrol4 as ic4
 
 _library_lock = Lock()
 _logger = logging.getLogger(__name__)
+_missing_feature_codes = (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented)
 
 
 class MyVideoCapture:
@@ -221,28 +222,38 @@ class MyVideoCapture:
             ConnectionError: 露光変更後にカメラとの接続が失われた場合。
             ic4.IC4Exception: ストリームの停止、再開、再接続用の状態保存に失敗した場合。
         """
-        with self._lock:
-            self._check_dialog_closed()
-            if restart_stream:
-                if self._grabber.is_streaming:
-                    self._grabber.stream_stop()
-                # 変更前から待機していた read() に古いストリームの画像を返させない。
-                self._sink = None
-            try:
-                self._apply_exposure_ms(exposure_ms)
-                self._remember_camera_state()
-            finally:
-                if restart_stream:
-                    try:
-                        if self.is_connected:
-                            self._start_stream()
-                    finally:
-                        # 再開時の例外でも、元のエラーを保ったまま復旧処理を起こす。
-                        if self._sink is None and self._reconnect_event is not None:
-                            self._reconnect_event.set()
+        # GenICam の ExposureTime はマイクロ秒単位。
+        self._set_manual_value(
+            ic4.PropId.EXPOSURE_TIME,
+            ((ic4.PropId.EXPOSURE_AUTO, "Off"), ("Exposure_Auto", False)),
+            exposure_ms,
+            label="露光時間",
+            unit="ms",
+            scale=1000,
+            restart_stream=restart_stream,
+        )
 
-            if restart_stream and self._sink is None:
-                raise ConnectionError("露光変更後にカメラとの接続が切断されました。")
+    def set_gain(self, gain, *, restart_stream=False):
+        """自動ゲインを解除して手動ゲインを設定する。
+
+        Args:
+            gain: カメラの Gain プロパティが使用する単位で指定するゲイン値。
+            restart_stream: True の場合は画像取得を止めてゲインを設定し、新しいストリームで再開する。
+                False の場合は画像取得を続けたまま設定する。
+
+        Raises:
+            ValueError: ゲインが設定範囲外の場合や、整数型のゲインに小数を指定した場合。
+            RuntimeError: カメラがゲイン設定の変更を受け付けなかった場合や設定画面が開いている場合。
+            ConnectionError: ゲイン変更後にカメラとの接続が失われた場合。
+            ic4.IC4Exception: ストリームの停止、再開、再接続用の状態保存に失敗した場合。
+        """
+        self._set_manual_value(
+            ic4.PropId.GAIN,
+            ((ic4.PropId.GAIN_AUTO, "Off"), ("Gain_Auto", False)),
+            gain,
+            label="ゲイン",
+            restart_stream=restart_stream,
+        )
 
     def show_property_dialog(self):
         """Windows 標準の IC4 カメラ設定ダイアログを開く。
@@ -344,37 +355,82 @@ class MyVideoCapture:
                 self._stream_changed.wait(timeout=remaining)
         return None
 
-    def _apply_exposure_ms(self, exposure_ms):
-        """自動露光の状態を管理しながら露光時間を書き込む。
+    def _set_manual_value(self, property_id, auto_options, value, *, label, restart_stream, unit="", scale=1):
+        """必要に応じてストリームを止め、一つのカメラ設定を更新する。"""
+        with self._lock:
+            self._check_dialog_closed()
+            if restart_stream:
+                if self._grabber.is_streaming:
+                    self._grabber.stream_stop()
+                # 変更前から待機していた read() に古いストリームの画像を返させない。
+                self._sink = None
+            try:
+                self._apply_manual_value(property_id, auto_options, value, label=label, unit=unit, scale=scale)
+                self._remember_camera_state()
+            finally:
+                if restart_stream:
+                    try:
+                        if self.is_connected:
+                            self._start_stream()
+                    finally:
+                        # 再開時の例外でも、元のエラーを保ったまま復旧処理を起こす。
+                        if self._sink is None and self._reconnect_event is not None:
+                            self._reconnect_event.set()
 
-        Args:
-            exposure_ms: 露光時間（ミリ秒）。
-        """
+            if restart_stream and self._sink is None:
+                raise ConnectionError(f"{label}の変更後にカメラとの接続が切断されました。")
+
+    def _apply_manual_value(self, property_id, auto_options, value, *, label, unit, scale):
+        """対象の自動調整を解除し、設定に失敗した場合はその自動調整の状態を戻す。"""
         try:
             properties = self._grabber.device_property_map
-            try:
-                auto_mode = properties.get_value_str(ic4.PropId.EXPOSURE_AUTO)
-            except ic4.IC4Exception as error:
-                if error.code not in (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented):
-                    raise
-                auto_mode = "Off"
+            auto_id = auto_mode = off_value = None
+            # DirectShow の自動調整は、GenICam の列挙型に対して bool で公開される。
+            for candidate_id, candidate_off in auto_options:
+                read_auto = properties.get_value_bool if isinstance(candidate_off, bool) else properties.get_value_str
+                try:
+                    auto_mode = read_auto(candidate_id)
+                except ic4.IC4Exception as error:
+                    if error.code not in _missing_feature_codes:
+                        raise
+                else:
+                    auto_id, off_value = candidate_id, candidate_off
+                    break
 
-            if auto_mode != "Off":
-                properties.set_value(ic4.PropId.EXPOSURE_AUTO, "Off")
+            restore_auto = auto_id is not None and auto_mode != off_value
+            if restore_auto:
+                properties.set_value(auto_id, off_value)
             try:
-                exposure = properties.find_float(ic4.PropId.EXPOSURE_TIME)
-                minimum, maximum = exposure.minimum, exposure.maximum
-                # GenICam の ExposureTime はマイクロ秒単位。
-                exposure_us = float(exposure_ms) * 1000
-                if not minimum <= exposure_us <= maximum:
-                    raise ValueError(f"露光時間は {minimum / 1000:g}～{maximum / 1000:g} ms で指定してください。")
-                exposure.value = exposure_us
+                prop, scale = self._find_manual_property(properties, property_id, scale)
+                minimum, maximum = prop.minimum, prop.maximum
+                native_value = float(value) * scale
+                if not minimum <= native_value <= maximum:
+                    bounds = f"{minimum / scale:g}～{maximum / scale:g} {unit}".rstrip()
+                    raise ValueError(f"{label}は {bounds} で指定してください。")
+                if isinstance(prop, ic4.PropInteger):
+                    integer_value = int(native_value)
+                    if integer_value != native_value:
+                        raise ValueError(f"{label}は整数で指定してください。")
+                    native_value = integer_value
+                prop.value = native_value
             except (ValueError, TypeError, ic4.IC4Exception):
-                if auto_mode != "Off":
-                    properties.set_value(ic4.PropId.EXPOSURE_AUTO, auto_mode)
+                if restore_auto:
+                    properties.set_value(auto_id, auto_mode)
                 raise
         except ic4.IC4Exception as error:
-            raise RuntimeError(f"露光時間を設定できませんでした。{error.message}") from error
+            raise RuntimeError(f"{label}を設定できませんでした。{error.message}") from error
+
+    def _find_manual_property(self, properties, property_id, scale):
+        """カメラが公開する手動調整のプロパティと単位変換係数を返す。"""
+        try:
+            return properties.find_float(property_id), scale
+        except ic4.IC4Exception as error:
+            if property_id == ic4.PropId.EXPOSURE_TIME and error.code in _missing_feature_codes:
+                # DirectShow の Exposure は秒単位。
+                return properties.find_float("Exposure"), 0.001
+            if property_id == ic4.PropId.GAIN and error.code == ic4.ErrorCode.GenICamTypeMismatch:
+                return properties.find_integer(property_id), scale
+            raise
 
     def _start_stream(self):
         """OpenCV で扱える BGR8 のストリームを開始する。"""
