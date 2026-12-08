@@ -26,6 +26,9 @@ try:
         ok, frame = cap.read(timeout_ms=1000)
         if ok:
             cv2.imshow("cam", frame)
+        elif not cap.is_connected:
+            print("カメラに接続できません。")
+            break
         if cv2.waitKey(1) & 0xFF == 27:
             break
 finally:
@@ -35,10 +38,50 @@ finally:
 
 設定ファイルを省略すると、IC4 が最初に検出したカメラを開きます。取得した画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
 
+OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるように、上の例のように `timeout_ms` を指定してください。`auto_reconnect=True` で既定の `read()` を使うと、切断中も復帰まで無期限に待機します。
+
+`read()` が失敗したときに `cap.is_connected` が `False` なら、切断などでカメラにアクセスできない状態です。カメラの接続状態は撮影停止中も確認できます。
+
+## 切断通知
+
+`MyVideoCapture(on_disconnect=...)` に引数なしの関数を渡すと、`read()` を呼んでいない間も IC4 の切断イベントを受け取れます。関数は別のスレッドで呼ばれます。
+
+```python
+from threading import Event
+
+from my_video_capture import MyVideoCapture
+
+disconnected = Event()
+cap = MyVideoCapture(on_disconnect=disconnected.set)
+try:
+    disconnected.wait()
+    print("カメラが切断されました。")
+finally:
+    cap.release()
+```
+
+## 自動再接続
+
+`MyVideoCapture(auto_reconnect=True, on_reconnect=...)` を使うと、切断後に同じカメラで撮影を再開した時点で、引数なしの関数を別スレッドで呼び出せます。
+
+切断中に `cap.read(timeout_ms=1000)` を呼ぶと、再接続とフレーム取得を合わせて最大 1000 ms 待ちます。時間内に撮影が再開し、フレームが届けば画像を返します。時間切れの場合は `(False, None)` を返します。`timeout_ms=-1` は無期限、`timeout_ms=0` は待機なしです。
+
+再接続時は、起動時や公開メソッドで設定を変更したときに保存した最新の状態を復元します。SDK のプロパティマップを直接変更した場合は、変更後に `cap.refresh_reconnect_state()` を呼ぶと、その設定も復元対象になります。
+
+```python
+from my_video_capture import MyVideoCapture
+
+with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を再開しました。")) as cap:
+    ok, frame = cap.read(timeout_ms=1000)
+```
+
+コンテキストの終了時や `cap.release()` を呼んだときに、カメラと再接続の待機を解放します。
+
 ## カメラ設定
 
-- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を表示できます。
+- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を表示できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
 - `cap.set_exposure_ms(5.0)` で撮影を続けたまま自動露光を解除し、手動露光を 5 ms に設定します。
+- `cap.set_exposure_ms(5.0, restart_stream=True)` は撮影を停止して露光を変更し、新しいストリームで再開します。続く `cap.read(timeout_ms=1000)` は再開後のフレームを待ちます。外部トリガーを使う場合はフレームの取得にトリガーが必要です。
 - `cap.save_properties("camera_config.json")` でカメラの識別情報と設定を保存します。`MyVideoCapture(config_file_path="camera_config.json")` または `cap.load_properties("camera_config.json")` で、保存されたカメラと設定を復元します。
 
 IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。

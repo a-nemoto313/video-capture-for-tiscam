@@ -1,0 +1,548 @@
+import unittest
+from contextlib import ExitStack
+from gc import collect
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread, get_ident
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
+from weakref import ref
+
+import imagingcontrol4 as ic4
+
+from my_video_capture import MyVideoCapture
+
+
+class MyVideoCaptureTest(unittest.TestCase):
+    def setUp(self):
+        self.grabber = Mock(spec=ic4.Grabber)
+        self.grabber.is_device_open = True
+        self.grabber.is_device_valid = True
+        self.grabber.is_streaming = True
+        self.device = SimpleNamespace(unique_name="camera-a")
+        self.grabber.device_info = self.device
+        self.original_sink = Mock(spec=ic4.SnapSink)
+        self.new_sink = Mock(spec=ic4.SnapSink)
+
+        self.exposure = SimpleNamespace(minimum=20.0, maximum=10000.0, value=100.0)
+        self.properties = self.grabber.device_property_map
+        self.properties.get_value_str.return_value = "Continuous"
+        self.properties.find_float.return_value = self.exposure
+
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        patches.enter_context(patch.object(ic4.Library, "get_version_info"))
+        self.devices = patches.enter_context(patch.object(ic4.DeviceEnum, "devices", return_value=[self.device]))
+        patches.enter_context(patch.object(ic4, "Grabber", return_value=self.grabber))
+        self.snap_sink = patches.enter_context(
+            patch.object(ic4, "SnapSink", side_effect=[self.original_sink, self.new_sink])
+        )
+
+    def test_timeout_does_not_indicate_camera_loss(self):
+        camera = MyVideoCapture()
+        self.original_sink.snap_single.side_effect = ic4.IC4Exception(ic4.ErrorCode.Timeout, "timeout")
+
+        self.assertEqual(camera.read(timeout_ms=50), (False, None))
+        self.assertTrue(camera.is_connected)
+
+    def test_disconnect_ends_an_indefinite_read(self):
+        def timeout_after_disconnect(_timeout):
+            self.assertTrue(self.grabber.is_device_valid, "切断後に再度フレームを待機しました。")
+            self.grabber.is_device_valid = False
+            raise ic4.IC4Exception(ic4.ErrorCode.Timeout, "timeout")
+
+        camera = MyVideoCapture()
+        self.original_sink.snap_single.side_effect = timeout_after_disconnect
+
+        self.assertEqual(camera.read(), (False, None))
+        self.assertFalse(camera.is_connected)
+        self.assertEqual(camera.read(), (False, None))
+        self.original_sink.snap_single.assert_called_once()
+
+    def test_disconnect_callback_can_release_camera_without_reading_frames(self):
+        def on_disconnect():
+            callback_threads.append(get_ident())
+            camera.release()
+            notified.set()
+
+        notified = Event()
+        callback_threads = []
+        camera = MyVideoCapture(on_disconnect=on_disconnect)
+        (callback,) = self.grabber.event_add_device_lost.call_args.args
+
+        self.grabber.is_device_valid = False
+        callback(self.grabber)
+
+        self.assertTrue(notified.wait(timeout=2))
+        self.assertEqual(len(callback_threads), 1)
+        self.assertNotEqual(callback_threads[0], get_ident())
+        self.original_sink.snap_single.assert_not_called()
+        self.grabber.event_remove_device_lost.assert_called_once_with(self.grabber.event_add_device_lost.return_value)
+        self.grabber.device_close.assert_called_once()
+
+    def test_normal_release_unregisters_callback_and_reopening_registers_again(self):
+        on_disconnect = Mock()
+        initial_token, replacement_token = object(), object()
+        self.grabber.event_add_device_lost.side_effect = [initial_token, replacement_token]
+        camera = MyVideoCapture(on_disconnect=on_disconnect)
+
+        camera.release()
+        self.grabber.is_device_open = False
+        self.grabber.is_device_valid = False
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "camera.json"
+            config.write_text("{}", encoding="utf-8")
+            camera.load_properties(config)
+        self.grabber.is_device_open = True
+        camera.release()
+
+        self.assertEqual(self.grabber.event_add_device_lost.call_count, 2)
+        self.assertEqual(self.grabber.event_remove_device_lost.call_args_list, [call(initial_token), call(replacement_token)])
+        on_disconnect.assert_not_called()
+
+    def test_start_failure_unregisters_disconnect_callback(self):
+        self.grabber.stream_setup.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "start failed")
+        self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_open", False)
+
+        with self.assertRaises(ic4.IC4Exception):
+            MyVideoCapture(on_disconnect=Mock())
+
+        self.grabber.event_remove_device_lost.assert_called_once_with(self.grabber.event_add_device_lost.return_value)
+        self.grabber.device_close.assert_called_once()
+
+    def test_exposure_change_defaults_to_the_running_stream(self):
+        camera = MyVideoCapture()
+        camera.set_exposure_ms(5.0)
+
+        self.properties.set_value.assert_called_once_with(ic4.PropId.EXPOSURE_AUTO, "Off")
+        self.assertEqual(self.exposure.value, 5000.0)
+        self.grabber.stream_stop.assert_not_called()
+        self.grabber.stream_setup.assert_called_once_with(self.original_sink)
+
+    def test_exposure_restart_discards_frames_from_original_stream(self):
+        def stop_stream():
+            self.assertEqual(self.exposure.value, 100.0)
+            self.properties.set_value.assert_not_called()
+
+        def start_stream(sink):
+            self.grabber.stream_stop.assert_called_once()
+            self.properties.set_value.assert_called_once_with(ic4.PropId.EXPOSURE_AUTO, "Off")
+            self.assertEqual(self.exposure.value, 5000.0)
+            self.assertIs(sink, self.new_sink)
+
+        def complete_previous_read(_timeout):
+            camera.set_exposure_ms(5.0, restart_stream=True)
+            return previous_buffer
+
+        camera = MyVideoCapture(on_disconnect=Mock())
+        self.addCleanup(camera.release)
+        previous_buffer = Mock(spec=ic4.ImageBuffer)
+        next_frame = object()
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = next_frame
+        self.grabber.stream_stop.side_effect = stop_stream
+        self.grabber.stream_setup.side_effect = start_stream
+        self.original_sink.snap_single.side_effect = complete_previous_read
+
+        self.assertEqual(camera.read(timeout_ms=50), (False, None))
+        previous_buffer.release.assert_called_once()
+        self.assertEqual(camera.read(timeout_ms=50), (True, next_frame))
+        self.original_sink.snap_single.assert_called_once()
+        self.grabber.event_add_device_lost.assert_called_once()
+        self.grabber.event_remove_device_lost.assert_not_called()
+
+    def test_failed_exposure_change_restarts_stream_and_restores_auto_mode(self):
+        camera = MyVideoCapture()
+        with self.assertRaises(ValueError):
+            camera.set_exposure_ms(20.0, restart_stream=True)
+
+        self.grabber.stream_stop.assert_called_once()
+        self.assertEqual(
+            self.properties.set_value.call_args_list,
+            [call(ic4.PropId.EXPOSURE_AUTO, "Off"), call(ic4.PropId.EXPOSURE_AUTO, "Continuous")],
+        )
+        self.assertEqual(self.exposure.value, 100.0)
+        self.assertEqual(self.grabber.stream_setup.call_args_list, [call(self.original_sink), call(self.new_sink)])
+
+    def test_failed_stream_restart_does_not_expose_original_stream(self):
+        camera = MyVideoCapture()
+        self.grabber.stream_setup.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restart failed")
+
+        with self.assertRaises(ic4.IC4Exception):
+            camera.set_exposure_ms(5.0, restart_stream=True)
+
+        self.assertEqual(camera.read(timeout_ms=50), (False, None))
+        self.assertEqual((camera.width, camera.height), (0, 0))
+        self.original_sink.snap_single.assert_not_called()
+
+    def test_failed_exposure_stream_restart_wakes_auto_reconnect(self):
+        def start_stream(sink):
+            if sink is self.new_sink:
+                self.assertTrue(self.grabber.is_device_valid)
+                raise restart_error
+
+        restart_error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restart failed")
+        reconnected_sink = Mock(spec=["snap_single"])
+        frame = object()
+        reconnected_sink.snap_single.return_value.numpy_copy.return_value = frame
+        self.snap_sink.side_effect = [self.original_sink, self.new_sink, reconnected_sink]
+        self.grabber.stream_setup.side_effect = start_stream
+        self.grabber.device_save_state.side_effect = lambda: bytearray(str(self.exposure.value), "ascii")
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+
+        with self.assertRaises(ic4.IC4Exception) as raised:
+            camera.set_exposure_ms(5.0, restart_stream=True)
+        self.assertIs(raised.exception, restart_error)
+
+        captured = []
+        reader = Thread(target=lambda: captured.append(camera.read()), daemon=True)
+        reader.start()
+        try:
+            reader.join(timeout=2)
+            self.assertFalse(reader.is_alive(), "ストリームの再開失敗後に read() が待ち続けました。")
+            self.assertEqual(captured, [(True, frame)])
+            self.grabber.device_open_from_state.assert_called_once_with(bytearray(b"5000.0"))
+            self.original_sink.snap_single.assert_not_called()
+        finally:
+            camera.release()
+            reader.join(timeout=2)
+
+    def test_disconnect_during_exposure_change_wakes_auto_reconnect(self):
+        def save_state():
+            if self.grabber.device_save_state.call_count == 2:
+                self.grabber.is_device_valid = False
+            return bytearray(b"camera-state")
+
+        self.grabber.device_save_state.side_effect = save_state
+        self.grabber.device_open_from_state.side_effect = lambda _state: setattr(self.grabber, "is_device_valid", True)
+        frame = object()
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+
+        with self.assertRaises(ConnectionError):
+            camera.set_exposure_ms(5.0, restart_stream=True)
+
+        captured = []
+        reader = Thread(target=lambda: captured.append(camera.read()), daemon=True)
+        reader.start()
+        try:
+            reader.join(timeout=2)
+            self.assertFalse(reader.is_alive(), "露光変更中の切断後に read() が待ち続けました。")
+            self.assertEqual(captured, [(True, frame)])
+            self.grabber.device_open_from_state.assert_called_once_with(bytearray(b"camera-state"))
+        finally:
+            camera.release()
+            reader.join(timeout=2)
+
+    def test_auto_reconnect_waits_for_original_camera_and_uses_latest_exposure(self):
+        def find_available_devices():
+            if original_camera_returned.is_set():
+                return [other_camera, self.device]
+            waiting_for_target.set()
+            return [other_camera]
+
+        def restore_state(state):
+            self.grabber.is_device_open = True
+            self.grabber.is_device_valid = True
+            self.exposure.value = float(state.decode())
+
+        original_camera_returned = Event()
+        waiting_for_target = Event()
+        stream_restarted = Event()
+        other_camera = SimpleNamespace(unique_name="camera-b")
+        reconnected_sink = SimpleNamespace(output_image_type=SimpleNamespace(width=640))
+        self.snap_sink.side_effect = [self.original_sink, self.new_sink, reconnected_sink]
+        self.grabber.device_save_state.side_effect = lambda: bytearray(str(self.exposure.value), "ascii")
+        self.grabber.device_open_from_state.side_effect = restore_state
+
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+        camera.set_exposure_ms(3.0)
+        camera.set_exposure_ms(5.0, restart_stream=True)
+        self.exposure.value = 100.0
+
+        self.grabber.stream_setup.side_effect = lambda _sink: stream_restarted.set()
+        self.devices.side_effect = find_available_devices
+        self.grabber.is_device_valid = False
+        (notify,) = self.grabber.event_add_device_lost.call_args.args
+        notify(self.grabber)
+
+        self.assertTrue(waiting_for_target.wait(timeout=2))
+        self.grabber.device_open_from_state.assert_not_called()
+        original_camera_returned.set()
+
+        self.assertTrue(stream_restarted.wait(timeout=3))
+        # width はストリームの再開と同じロックを使う。
+        self.assertEqual(camera.width, 640)
+        self.assertEqual(self.exposure.value, 5000.0)
+        self.grabber.device_open_from_state.assert_called_once_with(bytearray(b"5000.0"))
+        self.grabber.stream_setup.assert_called_with(reconnected_sink)
+        self.original_sink.snap_single.assert_not_called()
+
+    def test_auto_reconnect_retries_an_incomplete_restore(self):
+        def close_camera():
+            self.grabber.is_device_open = False
+            self.grabber.is_device_valid = False
+
+        def restore_state(_state):
+            self.grabber.is_device_open = True
+            self.grabber.is_device_valid = True
+            if self.grabber.device_open_from_state.call_count == 1:
+                raise ic4.IC4Exception(ic4.ErrorCode.Incomplete, "restore failed")
+
+        stream_restarted = Event()
+        reconnect_notified = Event()
+        state = bytearray(b"camera-state")
+        self.grabber.device_save_state.return_value = state
+        self.grabber.device_close.side_effect = close_camera
+        self.grabber.device_open_from_state.side_effect = restore_state
+        camera = MyVideoCapture(auto_reconnect=True, on_reconnect=reconnect_notified.set)
+        self.addCleanup(camera.release)
+        self.grabber.stream_setup.side_effect = lambda _sink: stream_restarted.set()
+        self.grabber.is_device_valid = False
+
+        (notify,) = self.grabber.event_add_device_lost.call_args.args
+        notify(self.grabber)
+
+        self.assertTrue(stream_restarted.wait(timeout=3))
+        self.assertTrue(reconnect_notified.wait(timeout=2))
+        self.assertEqual(self.grabber.device_open_from_state.call_args_list, [call(state), call(state)])
+        self.assertEqual(self.grabber.device_close.call_count, 2)
+        self.grabber.stream_setup.assert_called_with(self.new_sink)
+
+    def test_failed_settings_load_and_rollback_wake_auto_reconnect(self):
+        def close_camera():
+            self.grabber.is_device_open = False
+            self.grabber.is_device_valid = False
+
+        def restore_state(_state):
+            if self.grabber.device_open_from_state.call_count == 1:
+                raise restore_error
+            self.grabber.is_device_open = True
+            self.grabber.is_device_valid = True
+
+        load_error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "load failed")
+        restore_error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "rollback failed")
+        self.grabber.device_open_from_state_file.side_effect = load_error
+        self.grabber.device_open_from_state.side_effect = restore_state
+        self.grabber.device_close.side_effect = close_camera
+        frame = object()
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "camera.json"
+            config.write_text("{}", encoding="utf-8")
+            with self.assertRaises(ic4.IC4Exception) as raised:
+                camera.load_properties(config)
+        self.assertIs(raised.exception, load_error)
+        self.assertIs(raised.exception.__cause__, restore_error)
+
+        captured = []
+        reader = Thread(target=lambda: captured.append(camera.read()), daemon=True)
+        reader.start()
+        try:
+            reader.join(timeout=2)
+            self.assertFalse(reader.is_alive(), "設定復元の失敗後に read() が待ち続けました。")
+            self.assertEqual(captured, [(True, frame)])
+        finally:
+            camera.release()
+            reader.join(timeout=2)
+
+    def test_property_dialog_rejects_disconnected_and_released_cameras(self):
+        self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_valid", False)
+        with patch.object(ic4, "Dialogs", create=True) as dialogs, patch.object(
+            ic4, "PropertyDialogFlags", create=True
+        ):
+            dialogs.grabber_device_properties.side_effect = ic4.IC4Exception(
+                ic4.ErrorCode.DeviceInvalid, "device unavailable"
+            )
+            for released in (False, True):
+                with self.subTest(released=released):
+                    self.grabber.is_device_valid = True
+                    camera = MyVideoCapture()
+                    self.addCleanup(camera.release)
+                    if released:
+                        camera.release()
+                    else:
+                        self.grabber.is_device_valid = False
+
+                    with self.assertRaisesRegex(ConnectionError, "カメラに接続されていません"):
+                        camera.show_property_dialog()
+                    self.assertFalse(camera._dialog_open)
+            dialogs.grabber_device_properties.assert_not_called()
+
+    def test_release_cancels_a_pending_reconnect(self):
+        self.grabber.device_save_state.return_value = bytearray(b"camera-state")
+        with patch("my_video_capture.my_video_capture.Thread") as thread:
+            camera = MyVideoCapture(auto_reconnect=True)
+            run_worker = thread.call_args.kwargs["target"]
+            worker_args = thread.call_args.kwargs["args"]
+
+        self.grabber.is_device_valid = False
+        (notify,) = self.grabber.event_add_device_lost.call_args.args
+        notify(self.grabber)
+        camera.release()
+        run_worker(*worker_args)
+
+        self.grabber.device_open_from_state.assert_not_called()
+        self.grabber.event_remove_device_lost.assert_called_once_with(self.grabber.event_add_device_lost.return_value)
+
+    def test_auto_reconnect_remembers_loaded_and_dialog_settings(self):
+        initial = bytearray(b"initial")
+        loaded = bytearray(b"loaded")
+        adjusted = bytearray(b"adjusted")
+        directly_changed = bytearray(b"directly changed")
+        self.grabber.device_save_state.side_effect = [initial, initial, loaded, adjusted, directly_changed]
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "camera.json"
+            config.write_text("{}", encoding="utf-8")
+            camera.load_properties(config)
+        self.assertEqual(camera._reconnect_state, (self.device.unique_name, loaded))
+
+        with patch.object(ic4, "Dialogs", create=True), patch.object(
+            ic4, "PropertyDialogFlags", create=True
+        ):
+            camera.show_property_dialog()
+        self.assertEqual(camera._reconnect_state, (self.device.unique_name, adjusted))
+
+        camera.refresh_reconnect_state()
+        self.assertEqual(camera._reconnect_state, (self.device.unique_name, directly_changed))
+
+    def test_disconnected_read_waits_until_its_timeout(self):
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+        self.grabber.is_device_valid = False
+
+        with patch.object(camera._stream_changed, "wait", wraps=camera._stream_changed.wait) as wait:
+            self.assertEqual(camera.read(timeout_ms=0), (False, None))
+            wait.assert_not_called()
+            started = monotonic()
+            self.assertEqual(camera.read(timeout_ms=50), (False, None))
+
+        self.assertGreaterEqual(monotonic() - started, 0.04)
+        self.original_sink.snap_single.assert_not_called()
+
+    def test_waiting_read_gets_first_frame_after_reconnection(self):
+        def restore_state(_state):
+            self.grabber.is_device_valid = True
+
+        def snap_after_disconnect(_timeout):
+            self.grabber.is_device_valid = False
+            raise ic4.IC4Exception(ic4.ErrorCode.DeviceInvalid, "device lost")
+
+        def wait_for_stream(timeout):
+            waiting.set()
+            return original_wait(timeout)
+
+        waiting = Event()
+        captured = []
+        frame = object()
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        self.grabber.device_open_from_state.side_effect = restore_state
+        self.original_sink.snap_single.side_effect = snap_after_disconnect
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+        (notify,) = self.grabber.event_add_device_lost.call_args.args
+        original_wait = camera._stream_changed.wait
+
+        with patch.object(camera._stream_changed, "wait", side_effect=wait_for_stream):
+            reader = Thread(target=lambda: captured.append(camera.read(timeout_ms=1000)), daemon=True)
+            reader.start()
+            self.assertTrue(waiting.wait(timeout=2))
+            notify(self.grabber)
+            reader.join(timeout=2)
+
+        self.assertEqual(captured, [(True, frame)])
+
+    def test_release_wakes_read_waiting_indefinitely(self):
+        def wait_for_stream(timeout):
+            waiting.set()
+            return original_wait(timeout)
+
+        waiting = Event()
+        captured = []
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+        self.grabber.is_device_valid = False
+        original_wait = camera._stream_changed.wait
+
+        with patch.object(camera._stream_changed, "wait", side_effect=wait_for_stream):
+            reader = Thread(target=lambda: captured.append(camera.read()), daemon=True)
+            reader.start()
+            self.assertTrue(waiting.wait(timeout=2))
+            camera.release()
+            reader.join(timeout=2)
+
+        self.assertEqual(captured, [(False, None)])
+
+    def test_modal_dialog_keeps_reads_available_and_defers_reopening(self):
+        def show_dialog(*_args, **_kwargs):
+            shown.set()
+            if not dismissed.wait(timeout=3):
+                raise AssertionError("設定画面を別スレッドから閉じられませんでした。")
+
+        def run_dialog():
+            try:
+                camera.show_property_dialog()
+            except Exception as error:
+                dialog_errors.append(error)
+
+        shown = Event()
+        dismissed = Event()
+        reconnected = Event()
+        dialog_errors = []
+        camera = MyVideoCapture(auto_reconnect=True, on_reconnect=reconnected.set)
+        self.addCleanup(camera.release)
+        self.grabber.device_open_from_state.side_effect = lambda _state: setattr(self.grabber, "is_device_valid", True)
+        self.original_sink.output_image_type.width = 640
+
+        with patch.object(ic4, "Dialogs", create=True) as dialogs, patch.object(ic4, "PropertyDialogFlags", create=True):
+            dialogs.grabber_device_properties.side_effect = show_dialog
+            dialog = Thread(target=run_dialog, daemon=True)
+            dialog.start()
+            try:
+                self.assertTrue(shown.wait(timeout=2))
+                self.assertEqual(camera.width, 640)
+                camera.save_properties("unused.json")
+                self.grabber.device_save_state_to_file.assert_called_once_with("unused.json")
+                self.assertTrue(dialog.is_alive())
+                self.grabber.is_device_valid = False
+                (notify,) = self.grabber.event_add_device_lost.call_args.args
+                notify(self.grabber)
+                self.grabber.device_open_from_state.assert_not_called()
+            finally:
+                dismissed.set()
+                dialog.join(timeout=2)
+
+        self.assertFalse(dialog.is_alive())
+        self.assertEqual(dialog_errors, [])
+        self.grabber.device_save_state.assert_called_once()
+        self.assertTrue(reconnected.wait(timeout=2))
+
+    def test_context_manager_releases_camera_after_an_exception(self):
+        self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_open", False)
+        with self.assertRaises(ValueError):
+            with MyVideoCapture(auto_reconnect=True) as camera:
+                self.assertTrue(camera.is_connected)
+                raise ValueError("capture failed")
+
+        self.grabber.device_close.assert_called_once()
+        self.grabber.event_remove_device_lost.assert_called_once()
+
+    def test_idle_reconnect_thread_does_not_keep_camera_alive(self):
+        self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_open", False)
+        camera = MyVideoCapture(auto_reconnect=True)
+        camera_ref = ref(camera)
+        del camera
+        collect()
+
+        self.assertIsNone(camera_ref())
+        self.grabber.device_close.assert_called_once()
+        self.grabber.event_remove_device_lost.assert_called_once()
