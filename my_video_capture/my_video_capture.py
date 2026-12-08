@@ -184,7 +184,7 @@ class MyVideoCapture:
     def list_available_properties(self):
         """カメラが公開している利用可能なプロパティの名前を表示する。"""
         with self._lock:
-            for prop in self._grabber.device_property_map.all():
+            for prop in self._grabber.device_property_map.all:
                 if prop.is_available and prop.type != ic4.PropertyType.CATEGORY:
                     print(prop.name)
 
