@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from math import ceil
 from operator import index
 from pathlib import Path
@@ -255,6 +256,41 @@ class MyVideoCapture:
             restart_stream=restart_stream,
         )
 
+    def set_flip(self, *, horizontal=None, vertical=None):
+        """撮影を一時停止してカメラの反転設定を変更する。
+
+        Args:
+            horizontal: 左右反転の有効・無効。None なら現在値を保持する。
+            vertical: 上下反転の有効・無効。None なら現在値を保持する。
+
+        Raises:
+            TypeError: 軸の指定が bool または None 以外の場合。
+            ic4.IC4Exception: 指定した軸が未対応の場合や設定に失敗した場合。
+        """
+        axes = {ic4.PropId.REVERSE_X: horizontal, ic4.PropId.REVERSE_Y: vertical}
+        requested = {axis: value for axis, value in axes.items() if value is not None}
+        if not all(isinstance(value, bool) for value in requested.values()):
+            raise TypeError("反転設定には bool または None を指定してください。")
+        if not requested:
+            return
+
+        with self._camera_setting_change("反転設定", restart_stream=True):
+            properties = self._grabber.device_property_map
+            previous = {axis: properties.get_value_bool(axis) for axis in requested}
+            changed = []
+            try:
+                for axis, value in requested.items():
+                    if previous[axis] != value:
+                        properties.set_value(axis, value)
+                        changed.append(axis)
+            except ic4.IC4Exception:
+                for axis in reversed(changed):
+                    try:
+                        properties.set_value(axis, previous[axis])
+                    except ic4.IC4Exception:
+                        _logger.exception("反転設定 %s を元の値 %s に戻せませんでした。", axis, previous[axis])
+                raise
+
     def show_property_dialog(self):
         """Windows 標準の IC4 カメラ設定ダイアログを開く。
 
@@ -356,7 +392,13 @@ class MyVideoCapture:
         return None
 
     def _set_manual_value(self, property_id, auto_options, value, *, label, restart_stream, unit="", scale=1):
-        """必要に応じてストリームを止め、一つのカメラ設定を更新する。"""
+        """必要に応じて撮影を一時停止し、手動設定を適用する。"""
+        with self._camera_setting_change(label, restart_stream=restart_stream):
+            self._apply_manual_value(property_id, auto_options, value, label=label, unit=unit, scale=scale)
+
+    @contextmanager
+    def _camera_setting_change(self, label, *, restart_stream):
+        """設定変更中の排他制御と撮影の再開、再接続用の状態保存を行う。"""
         with self._lock:
             self._check_dialog_closed()
             if restart_stream:
@@ -365,7 +407,7 @@ class MyVideoCapture:
                 # 変更前から待機していた read() に古いストリームの画像を返させない。
                 self._sink = None
             try:
-                self._apply_manual_value(property_id, auto_options, value, label=label, unit=unit, scale=scale)
+                yield
                 self._remember_camera_state()
             finally:
                 if restart_stream:

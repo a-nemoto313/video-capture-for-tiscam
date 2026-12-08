@@ -85,6 +85,7 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 - DirectShow の `Exposure_Auto` と `Exposure` を使う機種も、`set_exposure_ms()` の引数はミリ秒です。
 - `cap.set_gain(6.0)` で撮影を続けたまま自動ゲインを解除し、手動ゲインを設定します。値の単位はカメラが公開する `Gain` プロパティに従います。dB の機種では `6.0` は 6 dB です。`cap.set_gain(6.0, restart_stream=True)` で撮影を一時停止してから変更できます。露光とゲインはそれぞれ必要なときに変更できます。
 - `Gain` が整数型の機種では整数値を指定します。
+- `cap.set_flip(horizontal=True, vertical=True)` で撮影を一時停止し、カメラ側で左右・上下を反転して再開します。180 度回して設置する場合は両方を有効にします。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。指定した軸の `ReverseX` または `ReverseY` にカメラが対応していない場合は `ic4.IC4Exception` が発生します。
 - `cap.save_properties("camera_config.json")` でカメラの識別情報と設定を保存します。`MyVideoCapture(config_file_path="camera_config.json")` または `cap.load_properties("camera_config.json")` で、保存されたカメラと設定を復元します。
 
 IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。

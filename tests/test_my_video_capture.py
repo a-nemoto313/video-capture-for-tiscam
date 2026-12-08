@@ -157,6 +157,41 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.properties.find_float.assert_called_once_with(ic4.PropId.EXPOSURE_TIME)
         self.assertEqual(self.exposure.value, 5000.0)
 
+    def test_flip_updates_only_requested_axis_and_restarts_stream(self):
+        camera = MyVideoCapture()
+        self.properties.get_value_bool.return_value = True
+        camera.set_flip(vertical=False)
+        self.properties.get_value_bool.assert_called_once_with(ic4.PropId.REVERSE_Y)
+        self.properties.set_value.assert_called_once_with(ic4.PropId.REVERSE_Y, False)
+        self.grabber.stream_stop.assert_called_once()
+        self.grabber.stream_setup.assert_called_with(self.new_sink)
+
+    def test_flip_restores_first_axis_when_second_write_fails(self):
+        camera = MyVideoCapture()
+        self.properties.get_value_bool.return_value = False
+        error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseY")
+        self.properties.set_value.side_effect = [None, error, None]
+        with self.assertRaises(ic4.IC4Exception):
+            camera.set_flip(horizontal=True, vertical=True)
+        self.assertEqual(self.properties.set_value.call_args_list, [
+            call(ic4.PropId.REVERSE_X, True), call(ic4.PropId.REVERSE_Y, True),
+            call(ic4.PropId.REVERSE_X, False),
+        ])
+        self.grabber.stream_setup.assert_called_with(self.new_sink)
+
+    def test_flip_preserves_write_error_when_rollback_fails(self):
+        camera = MyVideoCapture()
+        self.properties.get_value_bool.return_value = False
+        write_error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseY")
+        rollback_error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseX")
+        self.properties.set_value.side_effect = [None, write_error, rollback_error]
+        with self.assertLogs(MyVideoCapture.__module__, level="ERROR") as logs:
+            with self.assertRaises(ic4.IC4Exception) as raised:
+                camera.set_flip(horizontal=True, vertical=True)
+        self.assertIs(raised.exception, write_error)
+        self.assertIs(logs.records[0].exc_info[1], rollback_error)
+        self.grabber.stream_setup.assert_called_with(self.new_sink)
+
     def test_gain_and_exposure_can_be_changed_independently(self):
         camera = MyVideoCapture()
         camera.set_gain(6.0)
