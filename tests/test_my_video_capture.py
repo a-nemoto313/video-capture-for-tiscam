@@ -86,6 +86,38 @@ class MyVideoCaptureTest(unittest.TestCase):
         restored.snap_single.return_value.numpy_copy.return_value = expected
         self.assertIs(camera.read()[1], expected)
 
+    def test_unknown_pixel_format_uses_name_or_active_output(self):
+        camera = MyVideoCapture()
+        self.properties.get_value_int.return_value = 0x7FFFFFFE
+        self.properties.get_value_str.return_value = "Mono12p"
+        self.assertIn("Mono16", camera.available_output_formats())
+        self.properties.get_value_str.return_value = "VendorFormat"
+        self.assertEqual(camera.available_output_formats(), ("BGR8",))
+
+    def test_output_restore_failure_preserves_original_error(self):
+        camera = MyVideoCapture()
+        error = ic4.IC4Exception(ic4.ErrorCode.ConversionNotSupported, "Mono16")
+        self.snap_sink.side_effect = [self.new_sink, Mock()]
+        self.grabber.stream_setup.side_effect = [error, ic4.IC4Exception(ic4.ErrorCode.DeviceInvalid, "restore")]
+        with self.assertLogs(MyVideoCapture.__module__, level="ERROR"), self.assertRaises(ic4.IC4Exception) as caught:
+            camera.set_output_format("Mono16")
+        self.assertIs(caught.exception, error)
+
+    def test_load_properties_resets_software_flip_only_after_success(self):
+        camera = MyVideoCapture()
+        camera._software_flip_axes = (0,)
+        self.snap_sink.side_effect = [self.new_sink, Mock()]
+        error = ic4.IC4Exception(ic4.ErrorCode.DeviceInvalid, "load")
+        self.grabber.device_open_from_state_file.side_effect = [error, None]
+        with TemporaryDirectory() as folder:
+            config = Path(folder) / "camera.json"
+            config.touch()
+            with self.assertRaises(ic4.IC4Exception):
+                camera.load_properties(config)
+            self.assertEqual(camera._software_flip_axes, (0,))
+            camera.load_properties(config)
+            self.assertEqual(camera._software_flip_axes, ())
+
     def test_timeout_does_not_indicate_camera_loss(self):
         camera = MyVideoCapture()
         self.original_sink.snap_single.side_effect = ic4.IC4Exception(ic4.ErrorCode.Timeout, "timeout")

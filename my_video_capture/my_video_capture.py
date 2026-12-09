@@ -236,14 +236,17 @@ class MyVideoCapture:
             self._check_dialog_closed()
             self._register_disconnect_callback()
             previous_state = self._grabber.device_save_state() if self._grabber.is_device_valid else None
+            previous_axes = self._software_flip_axes
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
             self._close_device()
             try:
                 self._grabber.device_open_from_state_file(str(config_path))
+                self._software_flip_axes = ()
                 self._start_stream()
                 self._remember_camera_state()
             except ic4.IC4Exception as load_error:
                 self._close_device()
+                self._software_flip_axes = previous_axes
                 if previous_state is not None:
                     try:
                         self._grabber.device_open_from_state(previous_state)
@@ -308,11 +311,21 @@ class MyVideoCapture:
         with self._lock:
             if not self.is_connected:
                 raise ConnectionError("カメラに接続されていません。")
-            return self._available_output_formats()
+            return self._available_output_formats(self._source_format())
 
-    def _available_output_formats(self) -> Tuple[str, ...]:
+    def _source_format(self) -> Optional[ic4.PixelFormat]:
+        """メーカー固有の整数値では、SDK が認識する列挙名も確認する。"""
+        properties = self._grabber.device_property_map
+        value = properties.get_value_int("PixelFormat")
+        try:
+            return ic4.PixelFormat(value)
+        except ValueError:
+            return ic4.PixelFormat.__members__.get(properties.get_value_str("PixelFormat"))
+
+    def _available_output_formats(self, source: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
         """入力と SDK の変換先から NumPy 配列として返せる形式を求める。"""
-        source = ic4.PixelFormat(self._grabber.device_property_map.get_value_int("PixelFormat"))
+        if source is None:
+            return (self._output_format.name,) if self._sink is not None else ()
         targets = {source, *ic4.PixelFormat.enum_transforms(source)}
         if source.name.startswith("Mono") and ic4.PixelFormat.Mono8 in targets:
             targets.add(ic4.PixelFormat.BGR8)
@@ -333,7 +346,7 @@ class MyVideoCapture:
             self._check_dialog_closed()
             if not self.is_connected:
                 raise ConnectionError("カメラに接続されていません。")
-            available = self._available_output_formats()
+            available = self._available_output_formats(self._source_format())
             if pixel_format not in available:
                 raise ValueError(f"現在の入力で選べる出力形式は {', '.join(available)} です。")
             requested = ic4.PixelFormat[pixel_format]
@@ -346,7 +359,10 @@ class MyVideoCapture:
                 self._start_stream(requested)
             except ic4.IC4Exception:
                 if self.is_connected:
-                    self._start_stream()
+                    try:
+                        self._start_stream()
+                    except ic4.IC4Exception:
+                        _logger.exception("出力形式 %s で撮影を再開できませんでした。", self._output_format.name)
                 raise
             finally:
                 if self._sink is None and self._reconnect_event is not None:
@@ -618,10 +634,10 @@ class MyVideoCapture:
         try:
             self._grabber.stream_setup(sink)
         except ic4.IC4Exception as error:
-            if (error.code != ic4.ErrorCode.ConversionNotSupported
-                    or output_format != ic4.PixelFormat.BGR8
-                    or not self._grabber.device_property_map.get_value_str("PixelFormat").startswith("Mono")
-                    or "Mono8" not in self._available_output_formats()):
+            if error.code != ic4.ErrorCode.ConversionNotSupported or output_format != ic4.PixelFormat.BGR8:
+                raise
+            source = self._source_format()
+            if source is None or not source.name.startswith("Mono") or "Mono8" not in self._available_output_formats(source):
                 raise
             sink = ic4.SnapSink(accepted_pixel_formats=[ic4.PixelFormat.Mono8])
             self._grabber.stream_setup(sink)
