@@ -2,21 +2,26 @@ import logging
 from contextlib import contextmanager
 from math import ceil
 from operator import index
+from os import PathLike
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
-from weakref import ref
-
-from typing import Optional, Tuple
+from types import TracebackType
+from typing import Callable, Iterator, Literal, Optional, SupportsIndex, Tuple, Type, Union
+from weakref import ReferenceType, ref
 
 import imagingcontrol4 as ic4
 import numpy as np
 
 
+_Path = Union[str, PathLike]
+_Callback = Callable[[], object]
+_ReadResult = Union[Tuple[Literal[True], np.ndarray], Tuple[Literal[False], None]]
+_AutoOptions = Tuple[Tuple[str, Union[str, bool]], ...]
+
 _library_lock = Lock()
 _logger = logging.getLogger(__name__)
 _missing_feature_codes = (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented)
-
 # IC4 の numpy_wrap / numpy_copy が配列化できる形式に限る。パック形式は変換先から選ぶ。
 _array_formats = {
     "Mono8", "Mono16", "BGR8", "BGRa8", "BGRa16",
@@ -31,7 +36,14 @@ _array_formats = {
 class MyVideoCapture:
     """IC Imaging Control 4 を使ってカメラ 1 台から画像を取得する。"""
 
-    def __init__(self, config_file_path="", *, on_disconnect=None, auto_reconnect=False, on_reconnect=None):
+    def __init__(
+        self,
+        config_file_path: _Path = "",
+        *,
+        on_disconnect: Optional[_Callback] = None,
+        auto_reconnect: bool = False,
+        on_reconnect: Optional[_Callback] = None,
+    ) -> None:
         """カメラを開いて画像取得を開始する。
 
         Args:
@@ -59,16 +71,16 @@ class MyVideoCapture:
         self._lock = Lock()
         self._grabber = ic4.Grabber()
         self._stream_changed = Condition()
-        self._sink = None
+        self._sink: Optional[ic4.SnapSink] = None
         self._software_flip_axes: Tuple[int, ...] = ()
         self._output_format = ic4.PixelFormat.BGR8
         self._expand_mono = False
         self._on_disconnect = on_disconnect
         self._on_reconnect = on_reconnect
-        self._device_lost_token = None
+        self._device_lost_token: Optional[ic4.Grabber.DeviceLostNotificationToken] = None
         self._auto_reconnect = auto_reconnect
-        self._reconnect_event = None
-        self._reconnect_state = None
+        self._reconnect_event: Optional[Event] = None
+        self._reconnect_state: Optional[Tuple[str, bytearray]] = None
         self._dialog_open = False
         self._close_after_dialog = False
 
@@ -88,15 +100,20 @@ class MyVideoCapture:
                 self._release_resources()
                 raise
 
-    def __enter__(self):
+    def __enter__(self) -> "MyVideoCapture":
         """コンテキスト内で利用するカメラを返す。"""
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback):
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+    ) -> None:
         """コンテキストの終了時にカメラと通知登録を解放する。"""
         self.release()
 
-    def __del__(self):
+    def __del__(self) -> None:
         """破棄時に残っているカメラと通知登録の解放を試みる。"""
         if hasattr(self, "_close_after_dialog"):
             try:
@@ -106,7 +123,7 @@ class MyVideoCapture:
                 # インタープリター終了時は IC4 が既に終了していることがある。
                 pass
 
-    def read(self, timeout_ms=-1):
+    def read(self, timeout_ms: SupportsIndex = -1) -> _ReadResult:
         """次のフレームを取得する。
 
         Args:
@@ -136,13 +153,13 @@ class MyVideoCapture:
                 if sink is None:
                     break
             wait_ms = -1 if deadline is None else max(0, ceil((deadline - monotonic()) * 1000))
-            ok, frame = self._read_frame(sink, wait_ms)
-            if ok or self.is_connected or (deadline is not None and monotonic() >= deadline):
-                return ok, frame
+            result = self._read_frame(sink, wait_ms)
+            if result[0] or self.is_connected or (deadline is not None and monotonic() >= deadline):
+                return result
             sink = None
         return False, None
 
-    def _read_frame(self, sink, timeout_ms):
+    def _read_frame(self, sink: Optional[ic4.SnapSink], timeout_ms: int) -> _ReadResult:
         """指定されたストリームから次のフレームを取得する。"""
         if sink is None:
             return False, None
@@ -186,12 +203,12 @@ class MyVideoCapture:
                 return True, frame
         return False, None
 
-    def release(self):
+    def release(self) -> None:
         """画像取得と通知を終了する。設定画面の表示中は、画面を閉じた後にデバイスを閉じる。"""
         with self._lock:
             self._release_resources()
 
-    def save_properties(self, file_path):
+    def save_properties(self, file_path: _Path) -> None:
         """カメラの識別情報と現在の設定を IC4 のデバイス状態 JSON に保存する。
 
         Args:
@@ -200,7 +217,7 @@ class MyVideoCapture:
         with self._lock:
             self._grabber.device_save_state_to_file(str(file_path))
 
-    def load_properties(self, config_file_path):
+    def load_properties(self, config_file_path: _Path) -> None:
         """IC4 のデバイス状態 JSON に記録されたカメラを開き、設定を適用する。
 
         Args:
@@ -239,7 +256,7 @@ class MyVideoCapture:
                         raise load_error from restore_error
                 raise
 
-    def set_exposure_ms(self, exposure_ms, *, restart_stream=False):
+    def set_exposure_ms(self, exposure_ms: float, *, restart_stream: bool = False) -> None:
         """手動露光に切り替える。
 
         Args:
@@ -264,7 +281,7 @@ class MyVideoCapture:
             restart_stream=restart_stream,
         )
 
-    def set_gain(self, gain, *, restart_stream=False):
+    def set_gain(self, gain: float, *, restart_stream: bool = False) -> None:
         """自動ゲインを解除して手動ゲインを設定する。
 
         Args:
@@ -382,7 +399,7 @@ class MyVideoCapture:
                 raise
             self._software_flip_axes = tuple(sorted(software_axes))
 
-    def show_property_dialog(self):
+    def show_property_dialog(self) -> None:
         """Windows 標準の IC4 カメラ設定ダイアログを開く。
 
         Raises:
@@ -422,12 +439,12 @@ class MyVideoCapture:
                     if self._reconnect_event is not None:
                         self._reconnect_event.set()
 
-    def refresh_reconnect_state(self):
+    def refresh_reconnect_state(self) -> None:
         """SDK 経由で直接変更した設定を、自動再接続で復元する状態に反映する。"""
         with self._lock:
             self._remember_camera_state()
 
-    def list_available_properties(self):
+    def list_available_properties(self) -> None:
         """カメラが公開している利用可能なプロパティの名前を表示する。"""
         with self._lock:
             for prop in self._grabber.device_property_map.all:
@@ -435,23 +452,23 @@ class MyVideoCapture:
                     print(prop.name)
 
     @property
-    def is_connected(self):
+    def is_connected(self) -> bool:
         """開いているカメラに IC4 がアクセスできる場合に True を返す。"""
         return self._grabber.is_device_valid
 
     @property
-    def width(self):
+    def width(self) -> int:
         """取得画像の幅を返す。取得停止時は 0 を返す。"""
         image_type = self._stream_image_type()
         return image_type.width if image_type is not None else 0
 
     @property
-    def height(self):
+    def height(self) -> int:
         """取得画像の高さを返す。取得停止時は 0 を返す。"""
         image_type = self._stream_image_type()
         return image_type.height if image_type is not None else 0
 
-    def _stream_image_type(self):
+    def _stream_image_type(self) -> Optional[ic4.ImageType]:
         """設定画面によるストリームの一時停止中は画像の型を返さない。"""
         with self._lock:
             if self._sink is None or not self._grabber.is_streaming:
@@ -463,13 +480,21 @@ class MyVideoCapture:
                     return None
                 raise
 
-    def _check_dialog_closed(self):
+    def _check_dialog_closed(self) -> None:
         """ネイティブの設定画面が使用中のデバイスを変更する処理を防ぐ。"""
         if self._dialog_open:
             raise RuntimeError("カメラの設定画面を閉じてから操作してください。")
 
-    def _wait_for_stream(self, reconnect_event, deadline):
-        """自動再接続でストリームが準備されるまで待つ。"""
+    def _wait_for_stream(self, reconnect_event: Event, deadline: Optional[float]) -> Optional[ic4.SnapSink]:
+        """自動再接続でストリームが準備されるまで待つ。
+
+        Args:
+            reconnect_event: 待機を開始した時点の再接続イベント。解放時に無効になる。
+            deadline: monotonic() と同じ時計で表した期限（秒）。None は無期限。
+
+        Returns:
+            再開したストリーム。期限切れ、解放、または復元する状態がない場合は None。
+        """
         with self._stream_changed:
             while reconnect_event is self._reconnect_event:
                 if self._sink is not None and self.is_connected:
@@ -482,13 +507,23 @@ class MyVideoCapture:
                 self._stream_changed.wait(timeout=remaining)
         return None
 
-    def _set_manual_value(self, property_id, auto_options, value, *, label, restart_stream, unit="", scale=1):
+    def _set_manual_value(
+        self,
+        property_id: str,
+        auto_options: _AutoOptions,
+        value: float,
+        *,
+        label: str,
+        restart_stream: bool,
+        unit: str = "",
+        scale: float = 1,
+    ) -> None:
         """必要に応じて撮影を一時停止し、手動設定を適用する。"""
         with self._camera_setting_change(label, restart_stream=restart_stream):
             self._apply_manual_value(property_id, auto_options, value, label=label, unit=unit, scale=scale)
 
     @contextmanager
-    def _camera_setting_change(self, label, *, restart_stream):
+    def _camera_setting_change(self, label: str, *, restart_stream: bool) -> Iterator[None]:
         """設定変更中の排他制御と撮影の再開、再接続用の状態保存を行う。"""
         with self._lock:
             self._check_dialog_closed()
@@ -513,11 +548,20 @@ class MyVideoCapture:
             if restart_stream and self._sink is None:
                 raise ConnectionError(f"{label}の変更後にカメラとの接続が切断されました。")
 
-    def _apply_manual_value(self, property_id, auto_options, value, *, label, unit, scale):
+    def _apply_manual_value(
+        self,
+        property_id: str,
+        auto_options: _AutoOptions,
+        value: float,
+        *,
+        label: str,
+        unit: str,
+        scale: float,
+    ) -> None:
         """対象の自動調整を解除し、設定に失敗した場合はその自動調整の状態を戻す。"""
         try:
             properties = self._grabber.device_property_map
-            auto_id = auto_mode = off_value = None
+            previous_auto = None
             # DirectShow の自動調整は、GenICam の列挙型に対して bool で公開される。
             for candidate_id, candidate_off in auto_options:
                 read_auto = properties.get_value_bool if isinstance(candidate_off, bool) else properties.get_value_str
@@ -527,12 +571,11 @@ class MyVideoCapture:
                     if error.code not in _missing_feature_codes:
                         raise
                 else:
-                    auto_id, off_value = candidate_id, candidate_off
+                    if auto_mode != candidate_off:
+                        properties.set_value(candidate_id, candidate_off)
+                        previous_auto = (candidate_id, auto_mode)
                     break
 
-            restore_auto = auto_id is not None and auto_mode != off_value
-            if restore_auto:
-                properties.set_value(auto_id, off_value)
             try:
                 prop, scale = self._find_manual_property(properties, property_id, scale)
                 minimum, maximum = prop.minimum, prop.maximum
@@ -547,13 +590,15 @@ class MyVideoCapture:
                     native_value = integer_value
                 prop.value = native_value
             except (ValueError, TypeError, ic4.IC4Exception):
-                if restore_auto:
-                    properties.set_value(auto_id, auto_mode)
+                if previous_auto is not None:
+                    properties.set_value(*previous_auto)
                 raise
         except ic4.IC4Exception as error:
             raise RuntimeError(f"{label}を設定できませんでした。{error.message}") from error
 
-    def _find_manual_property(self, properties, property_id, scale):
+    def _find_manual_property(
+        self, properties: ic4.PropertyMap, property_id: str, scale: float
+    ) -> Tuple[Union[ic4.PropFloat, ic4.PropInteger], float]:
         """カメラが公開する手動調整のプロパティと単位変換係数を返す。"""
         try:
             return properties.find_float(property_id), scale
@@ -587,7 +632,7 @@ class MyVideoCapture:
             self._sink = sink
             self._stream_changed.notify_all()
 
-    def _register_disconnect_callback(self):
+    def _register_disconnect_callback(self) -> None:
         """IC4 がデバイスの切断を検出したときの通知を登録する。"""
         callback = self._on_disconnect
         if self._device_lost_token is not None or (callback is None and not self._auto_reconnect):
@@ -595,7 +640,7 @@ class MyVideoCapture:
 
         reconnect_event = Event() if self._auto_reconnect else None
 
-        def notify(_grabber):
+        def notify(_grabber: ic4.Grabber) -> None:
             # IC4 の通知スレッドの外で、カメラの操作や呼び出し側への通知を行う。
             if reconnect_event is not None:
                 reconnect_event.set()
@@ -607,14 +652,14 @@ class MyVideoCapture:
             self._reconnect_event = reconnect_event
             Thread(target=self._wait_for_reconnect, args=(ref(self), reconnect_event), daemon=True).start()
 
-    def _remember_camera_state(self):
+    def _remember_camera_state(self) -> None:
         """再接続時に復元する設定と対象の個体を記録する。"""
         if self._auto_reconnect:
             device_name = self._grabber.device_info.unique_name
             self._reconnect_state = (device_name, self._grabber.device_save_state())
 
     @staticmethod
-    def _wait_for_reconnect(capture_ref, reconnect_event):
+    def _wait_for_reconnect(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:
         """切断通知を待ち、対象のカメラが戻るまで再接続を試行する。"""
         retry_after = None
         while True:
@@ -639,7 +684,7 @@ class MyVideoCapture:
                     # ドライバーの再検出や一時的なオープン失敗に備えて再試行する。
                     retry_after = 1.0
                     try:
-                        if capture._try_reconnect():
+                        if capture._try_reconnect(*capture._reconnect_state):
                             retry_after = None
                             callback = capture._on_reconnect
                     except ic4.IC4Exception:
@@ -651,9 +696,8 @@ class MyVideoCapture:
                 Thread(target=callback, daemon=True).start()
                 del callback
 
-    def _try_reconnect(self):
-        """同じ個体を検出したら状態を復元し、新しいストリームを開始する。"""
-        device_name, state = self._reconnect_state
+    def _try_reconnect(self, device_name: str, state: bytearray) -> bool:
+        """呼び出し側が _lock を保持し、復元用の状態を確認した後に同じ個体の撮影再開を試みる。"""
         self._close_device()
         if not any(device.unique_name == device_name for device in ic4.DeviceEnum.devices()):
             return False
@@ -668,7 +712,7 @@ class MyVideoCapture:
             if self._sink is None:
                 self._close_device()
 
-    def _release_resources(self):
+    def _release_resources(self) -> None:
         """通知登録を解除し、カメラを閉じる。"""
         with self._stream_changed:
             reconnect_event = self._reconnect_event
@@ -689,7 +733,7 @@ class MyVideoCapture:
             else:
                 self._close_device()
 
-    def _close_device(self):
+    def _close_device(self) -> None:
         """カメラを閉じ、IC4 に現在のストリームを停止させる。"""
         self._sink = None
         if self._grabber.is_device_open:
