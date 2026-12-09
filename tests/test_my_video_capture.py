@@ -47,6 +47,18 @@ class MyVideoCaptureTest(unittest.TestCase):
             patch.object(ic4, "SnapSink", side_effect=[self.original_sink, self.new_sink])
         )
 
+    def test_set_property_updates_reconnect_state_only_after_success(self):
+        with MyVideoCapture(auto_reconnect=True) as cap:
+            self.grabber.device_save_state.reset_mock()
+            cap.set_property("TriggerMode", "Off")
+            self.properties.set_value.assert_called_once_with("TriggerMode", "Off")
+            self.grabber.device_save_state.assert_called_once_with()
+            self.properties.set_value.side_effect = TypeError("unsupported value")
+            with self.assertRaises(TypeError):
+                cap.set_property("Gamma", object())
+            self.grabber.device_save_state.assert_called_once_with()
+            self.grabber.stream_stop.assert_not_called()
+
     def test_mono12p_default_output_expands_luminance_to_bgr(self):
         self.properties.get_value_str.return_value = "Mono12p"
         self.grabber.stream_setup.side_effect = [
@@ -137,6 +149,22 @@ class MyVideoCaptureTest(unittest.TestCase):
                     open_config(path)
                 self.assertEqual(caught.exception.code, ic4.ErrorCode.DeviceInvalid)
                 path.unlink()
+
+    def test_failed_save_preserves_config_and_removes_partial_file(self):
+        self.grabber.device_save_state.return_value = bytearray(b"state")
+        with MyVideoCapture() as camera, TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            camera.save_properties(path)
+            original = path.read_bytes()
+
+            def fail_write(config, stream, **kwargs):
+                stream.write("{")
+                raise OSError("write failed")
+
+            with patch.object(json, "dump", side_effect=fail_write), self.assertRaises(OSError):
+                camera.save_properties(path)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_rotation_config_restores_software_axes(self):
         self.properties.get_value_bool.side_effect = ic4.IC4Exception(

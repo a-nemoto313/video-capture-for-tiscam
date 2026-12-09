@@ -93,6 +93,12 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 - `cap.get_exposure_ms()` と `cap.get_gain()` は、`value`、`minimum`、`maximum`、`increment`、`type`（`"float"` または `"int"`）、`auto` を持つ辞書を返します。露光の数値はすべて ms です。固定刻みがなければ `increment` は `None` です。`auto` はカメラの列挙名（例 `"Off"`）、旧型では真偽値、未対応なら `None` です。
 - ホワイトバランス、ガンマ、フレームレート、トリガーなどは `cap.get_property_info(name)` で確認できます。上記の数値情報に加え、列挙型の利用可能な `choices` と、現在書き込めないことを示す `read_only` を返します。該当しない値や範囲は `None` です。単位とプロパティ名はカメラに従います。
 
+`cap.set_property(name, value)` は撮影中に書き込み可能なプロパティを設定します。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。名前、単位、範囲、列挙型の選択肢はカメラに従います。ミリ秒での露光指定や自動モードの解除には、引き続き `set_exposure_ms()` と `set_gain()` を使えます。
+
+画像の向きは `set_flip()` または `set_rotation()` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
+
+`get_property_info()` の `type` は露光・ゲインの取得 API と同様に数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `ic4.IC4Exception` が発生する場合があります。
+
 ### 設定ファイル
 
 `cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。

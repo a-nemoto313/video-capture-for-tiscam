@@ -6,6 +6,7 @@ from math import ceil
 from operator import index
 from os import PathLike
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
@@ -242,7 +243,16 @@ class MyVideoCapture:
                 config["rotation"] = 180 if flips[0] else 0
             else:
                 config["flip"] = flips
-            Path(file_path).write_text(json.dumps(config, indent=2), encoding="utf-8")
+            path = Path(file_path).resolve()
+            temp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+            temporary_path = Path(temp.name)
+            try:
+                with temp:
+                    json.dump(config, temp, indent=2)
+                # Windows では一時ファイルを閉じてから同じボリューム内で置換する。
+                temporary_path.replace(path)
+            finally:
+                temporary_path.unlink(missing_ok=True)
 
     @staticmethod
     def _read_config(path: Path) -> Optional[Tuple[bytearray, Tuple[bool, bool]]]:
@@ -365,6 +375,21 @@ class MyVideoCapture:
             label="ゲイン",
             restart_stream=restart_stream,
         )
+
+    def set_property(self, name: str, value: Union[int, float, bool, str]) -> None:
+        """撮影を続けたまま、指定したデバイスプロパティに値を書き込む。
+
+        Args:
+            name: カメラが公開するプロパティ名。
+            value: カメラの単位で指定する値。列挙型では選択肢名を指定できる。
+
+        Raises:
+            RuntimeError: カメラの設定画面が開いている場合。
+            TypeError: IC4 が対応していない型の値を渡した場合。
+            ic4.IC4Exception: 書き込みや再接続用の状態保存に失敗した場合。
+        """
+        with self._camera_setting_change(name, restart_stream=False):
+            self._grabber.device_property_map.set_value(name, value)
 
     def get_property_info(self, name: str) -> Dict[str, Any]:
         """指定したプロパティの型、値、範囲、選択肢と書き込み制限を返す。"""
