@@ -1,3 +1,5 @@
+import base64
+import json
 import logging
 from contextlib import contextmanager
 from math import ceil
@@ -7,7 +9,7 @@ from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
-from typing import Callable, Iterator, Literal, Optional, SupportsIndex, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterator, Literal, Optional, SupportsIndex, Tuple, Type, Union
 from weakref import ReferenceType, ref
 
 import imagingcontrol4 as ic4
@@ -19,6 +21,8 @@ _Callback = Callable[[], object]
 _ReadResult = Union[Tuple[Literal[True], np.ndarray], Tuple[Literal[False], None]]
 _AutoOptions = Tuple[Tuple[str, Union[str, bool]], ...]
 
+_exposure_auto: _AutoOptions = ((ic4.PropId.EXPOSURE_AUTO, "Off"), ("Exposure_Auto", False))
+_gain_auto: _AutoOptions = ((ic4.PropId.GAIN_AUTO, "Off"), ("Gain_Auto", False))
 _library_lock = Lock()
 _logger = logging.getLogger(__name__)
 _missing_feature_codes = (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented)
@@ -31,6 +35,12 @@ _array_formats = {
     "PolarizedADIMono8", "PolarizedADIMono16", "PolarizedADIRGB8", "PolarizedADIRGB16",
     "PolarizedQuadMono8", "PolarizedQuadMono16", "PolarizedQuadBG8", "PolarizedQuadBG16",
 }
+
+
+def _validate_rotation(rotation: int) -> None:
+    """設定ファイルと API で使用できる回転角を確認する。"""
+    if type(rotation) is not int or rotation not in (0, 180):
+        raise ValueError("rotation には 0 または 180 を指定してください。")
 
 
 class MyVideoCapture:
@@ -47,13 +57,14 @@ class MyVideoCapture:
         """カメラを開いて画像取得を開始する。
 
         Args:
-            config_file_path: IC4 のデバイス状態 JSON のパス。省略時は最初に検出したカメラを開く。
+            config_file_path: ライブラリ設定または IC4 のデバイス状態 JSON。省略時は最初のカメラを開く。
             on_disconnect: カメラが切断されたときに別スレッドで呼ぶ引数なしの関数。省略時は通知しない。
             auto_reconnect: True の場合は同じカメラが戻ったときに最新の設定を復元し、画像取得を再開する。
             on_reconnect: 自動再接続で画像取得を再開したときに別スレッドで呼ぶ引数なしの関数。
 
         Raises:
             TypeError: 通知用の引数が呼び出せるオブジェクトでない場合。
+            FileNotFoundError: 指定した設定ファイルが存在しない場合。
             ConnectionError: 設定を指定せずに起動し、IC4 対応デバイスが見つからなかった場合。
             ic4.IC4Exception: デバイスを開けなかった場合や画像取得を開始できなかった場合。
         """
@@ -88,7 +99,8 @@ class MyVideoCapture:
             try:
                 self._register_disconnect_callback()
                 if config_file_path:
-                    self._grabber.device_open_from_state_file(str(config_file_path))
+                    path = Path(config_file_path)
+                    self._open_config(path, self._read_config(path))
                 else:
                     devices = ic4.DeviceEnum.devices()
                     if not devices:
@@ -209,16 +221,66 @@ class MyVideoCapture:
             self._release_resources()
 
     def save_properties(self, file_path: _Path) -> None:
-        """カメラの識別情報と現在の設定を IC4 のデバイス状態 JSON に保存する。
+        """デバイス状態と画像の向きを同じ JSON に保存する。
 
         Args:
             file_path: 保存先のパス。
         """
         with self._lock:
-            self._grabber.device_save_state_to_file(str(file_path))
+            properties = self._grabber.device_property_map
+            flips = []
+            for axis, dimension in ((ic4.PropId.REVERSE_X, 1), (ic4.PropId.REVERSE_Y, 0)):
+                try:
+                    hardware = properties.get_value_bool(axis)
+                except ic4.IC4Exception as error:
+                    if error.code not in _missing_feature_codes:
+                        raise
+                    hardware = False
+                flips.append(bool(hardware) != (dimension in self._software_flip_axes))
+            config: Dict[str, Any] = {"ic4_state": base64.b64encode(self._grabber.device_save_state()).decode("ascii")}
+            if flips[0] == flips[1]:
+                config["rotation"] = 180 if flips[0] else 0
+            else:
+                config["flip"] = flips
+            Path(file_path).write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    @staticmethod
+    def _read_config(path: Path) -> Optional[Tuple[bytearray, Tuple[bool, bool]]]:
+        """撮影を止める前に設定ファイルの形式と向きを確認する。"""
+        try:
+            config = json.loads(path.read_bytes())
+            if not isinstance(config, dict):
+                raise ValueError("設定には JSON オブジェクトが必要です。")
+            if "ic4_state" not in config:
+                return None
+            state = bytearray(base64.b64decode(config["ic4_state"], validate=True))
+            if "rotation" in config:
+                rotation = config["rotation"]
+                _validate_rotation(rotation)
+                flips = [rotation == 180] * 2
+            else:
+                flips = config.get("flip", [])
+                if not isinstance(flips, list) or len(flips) != 2 or not all(type(v) is bool for v in flips):
+                    raise ValueError("回転角または 2 軸の反転設定が必要です。")
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, TypeError) as error:
+            raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
+        return state, (flips[0], flips[1])
+
+    def _open_config(self, path: Path, config: Optional[Tuple[bytearray, Tuple[bool, bool]]]) -> None:
+        """撮影開始前にデバイスを開き、指定された向きを適用する。"""
+        if config is None:
+            self._grabber.device_open_from_state_file(str(path))
+            self._software_flip_axes = ()
+            return
+        state, flips = config
+        self._grabber.device_open_from_state(state)
+        self._software_flip_axes = ()
+        self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
 
     def load_properties(self, config_file_path: _Path) -> None:
-        """IC4 のデバイス状態 JSON に記録されたカメラを開き、設定を適用する。
+        """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
         Args:
             config_file_path: 読み込む設定ファイルのパス。
@@ -229,22 +291,20 @@ class MyVideoCapture:
             ic4.IC4Exception: カメラの設定復元やストリーム開始に失敗した場合。
         """
         config_path = Path(config_file_path)
-        if not config_path.is_file():
-            raise FileNotFoundError(f"カメラ設定ファイルが見つかりません。{config_path}")
 
         with self._lock:
             self._check_dialog_closed()
+            config = self._read_config(config_path)
             self._register_disconnect_callback()
             previous_state = self._grabber.device_save_state() if self._grabber.is_device_valid else None
             previous_axes = self._software_flip_axes
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
             self._close_device()
             try:
-                self._grabber.device_open_from_state_file(str(config_path))
-                self._software_flip_axes = ()
+                self._open_config(config_path, config)
                 self._start_stream()
                 self._remember_camera_state()
-            except ic4.IC4Exception as load_error:
+            except (FileNotFoundError, ic4.IC4Exception) as load_error:
                 self._close_device()
                 self._software_flip_axes = previous_axes
                 if previous_state is not None:
@@ -276,7 +336,7 @@ class MyVideoCapture:
         # GenICam の ExposureTime はマイクロ秒単位。
         self._set_manual_value(
             ic4.PropId.EXPOSURE_TIME,
-            ((ic4.PropId.EXPOSURE_AUTO, "Off"), ("Exposure_Auto", False)),
+            _exposure_auto,
             exposure_ms,
             label="露光時間",
             unit="ms",
@@ -300,11 +360,67 @@ class MyVideoCapture:
         """
         self._set_manual_value(
             ic4.PropId.GAIN,
-            ((ic4.PropId.GAIN_AUTO, "Off"), ("Gain_Auto", False)),
+            _gain_auto,
             gain,
             label="ゲイン",
             restart_stream=restart_stream,
         )
+
+    def get_property_info(self, name: str) -> Dict[str, Any]:
+        """指定したプロパティの型、値、範囲、選択肢と書き込み制限を返す。"""
+        with self._lock:
+            prop = self._grabber.device_property_map.find(name)
+            kind = prop.type.name.lower()
+            info: Dict[str, Any] = {
+                "type": kind, "read_only": prop.is_readonly or prop.is_locked,
+                "minimum": None, "maximum": None, "increment": None, "choices": None,
+            }
+            if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
+                info.update(self._numeric_info(prop, 1))
+            else:
+                info["value"] = getattr(prop, "value", None)
+                if isinstance(prop, ic4.PropEnumeration):
+                    info["choices"] = tuple(entry.name for entry in prop.entries if entry.is_available)
+            return info
+
+    @staticmethod
+    def _numeric_info(prop: Union[ic4.PropFloat, ic4.PropInteger], scale: float) -> Dict[str, Any]:
+        """数値と範囲を呼び出し側の単位に換算する。"""
+        info: Dict[str, Any] = {
+            "type": "int" if isinstance(prop, ic4.PropInteger) else "float",
+            "value": prop.value, "minimum": prop.minimum, "maximum": prop.maximum,
+            "increment": prop.increment if prop.increment_mode == ic4.PropertyIncrementMode.INCREMENT else None,
+        }
+        if scale != 1:
+            for key in ("value", "minimum", "maximum", "increment"):
+                if info[key] is not None:
+                    info[key] /= scale
+        return info
+
+    def get_exposure_ms(self) -> Dict[str, Any]:
+        """露光時間、範囲、刻み幅をミリ秒で返し、自動露光の状態を含める。"""
+        return self._get_manual_info(ic4.PropId.EXPOSURE_TIME, _exposure_auto, 1000)
+
+    def get_gain(self) -> Dict[str, Any]:
+        """ゲインの型、値、範囲、刻み幅と自動ゲインの状態を返す。"""
+        return self._get_manual_info(ic4.PropId.GAIN, _gain_auto, 1)
+
+    def _get_manual_info(self, name: str, options: _AutoOptions, scale: float) -> Dict[str, Any]:
+        """手動設定と同じプロパティから現在値と自動調整状態を取得する。"""
+        with self._lock:
+            properties = self._grabber.device_property_map
+            prop, scale = self._find_manual_property(properties, name, scale)
+            info = self._numeric_info(prop, scale)
+            info["auto"] = None
+            for candidate, off in options:
+                try:
+                    read = properties.get_value_bool if isinstance(off, bool) else properties.get_value_str
+                    info["auto"] = read(candidate)
+                    break
+                except ic4.IC4Exception as error:
+                    if error.code not in _missing_feature_codes:
+                        raise
+            return info
 
     def available_output_formats(self) -> Tuple[str, ...]:
         """現在の入力から read() で取得できる出力形式名を返す。"""
@@ -387,36 +503,48 @@ class MyVideoCapture:
             return
 
         with self._camera_setting_change("反転設定", restart_stream=True):
-            properties = self._grabber.device_property_map
-            software_axes = set(self._software_flip_axes)
-            changed = []
-            try:
-                for axis, value in requested.items():
-                    dimension = 1 if axis == ic4.PropId.REVERSE_X else 0
-                    current = False
-                    try:
-                        current = properties.get_value_bool(axis)
-                        if current != value:
-                            properties.set_value(axis, value)
-                            changed.append((axis, current))
-                    except ic4.IC4Exception as error:
-                        if error.code not in _missing_feature_codes:
-                            raise
-                        if current != value:
-                            software_axes.add(dimension)
-                            continue
-                    software_axes.discard(dimension)
-            except ic4.IC4Exception:
-                for axis, previous in reversed(changed):
-                    try:
-                        properties.set_value(axis, previous)
-                    except ic4.IC4Exception:
-                        _logger.exception("反転設定 %s を元の値 %s に戻せませんでした。", axis, previous)
-                raise
-            self._software_flip_axes = tuple(sorted(software_axes))
+            self._apply_flip(requested)
 
-    def show_property_dialog(self) -> None:
+    def set_rotation(self, rotation: int) -> None:
+        """画像の向きを 0 度または 180 度に設定する。"""
+        _validate_rotation(rotation)
+        self.set_flip(horizontal=rotation == 180, vertical=rotation == 180)
+
+    def _apply_flip(self, requested: Dict[str, bool]) -> None:
+        """停止中のカメラに反転を適用し、未対応の軸を記録する。"""
+        properties = self._grabber.device_property_map
+        software_axes = set(self._software_flip_axes)
+        changed = []
+        try:
+            for axis, value in requested.items():
+                dimension = 1 if axis == ic4.PropId.REVERSE_X else 0
+                current = False
+                try:
+                    current = properties.get_value_bool(axis)
+                    if current != value:
+                        properties.set_value(axis, value)
+                        changed.append((axis, current))
+                except ic4.IC4Exception as error:
+                    if error.code not in _missing_feature_codes:
+                        raise
+                    if current != value:
+                        software_axes.add(dimension)
+                        continue
+                software_axes.discard(dimension)
+        except ic4.IC4Exception:
+            for axis, previous in reversed(changed):
+                try:
+                    properties.set_value(axis, previous)
+                except ic4.IC4Exception:
+                    _logger.exception("反転設定 %s を元の値 %s に戻せませんでした。", axis, previous)
+            raise
+        self._software_flip_axes = tuple(sorted(software_axes))
+
+    def show_property_dialog(self, *, blocking: bool = True) -> None:
         """Windows 標準の IC4 カメラ設定ダイアログを開く。
+
+        Args:
+            blocking: False は別スレッドで表示し、呼び出し元のプレビューを継続する。
 
         Raises:
             ConnectionError: カメラが未接続または解放済みの場合。
@@ -429,6 +557,17 @@ class MyVideoCapture:
                 raise ConnectionError("カメラに接続されていません。")
             self._dialog_open = True
 
+            if not blocking:
+                try:
+                    Thread(target=self._run_property_dialog, daemon=True).start()
+                except RuntimeError:
+                    self._dialog_open = False
+                    raise
+                return
+        self._run_property_dialog()
+
+    def _run_property_dialog(self) -> None:
+        """ダイアログを表示し、終了後に設定保存または保留中の解放を行う。"""
         dialog_closed = False
         try:
             ic4.Dialogs.grabber_device_properties(
@@ -577,12 +716,15 @@ class MyVideoCapture:
         """対象の自動調整を解除し、設定に失敗した場合はその自動調整の状態を戻す。"""
         try:
             properties = self._grabber.device_property_map
-            previous_auto = None
+            previous_auto: Optional[Tuple[str, Union[str, bool]]] = None
             # DirectShow の自動調整は、GenICam の列挙型に対して bool で公開される。
             for candidate_id, candidate_off in auto_options:
-                read_auto = properties.get_value_bool if isinstance(candidate_off, bool) else properties.get_value_str
                 try:
-                    auto_mode = read_auto(candidate_id)
+                    auto_mode: Union[str, bool]
+                    if isinstance(candidate_off, bool):
+                        auto_mode = properties.get_value_bool(candidate_id)
+                    else:
+                        auto_mode = properties.get_value_str(candidate_id)
                 except ic4.IC4Exception as error:
                     if error.code not in _missing_feature_codes:
                         raise

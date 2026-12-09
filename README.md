@@ -87,8 +87,17 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 - DirectShow の `Exposure_Auto` と `Exposure` を使う機種も、`set_exposure_ms()` の引数はミリ秒です。
 - `cap.set_gain(6.0)` で撮影を続けたまま自動ゲインを解除し、手動ゲインを設定します。値の単位はカメラが公開する `Gain` プロパティに従います。dB の機種では `6.0` は 6 dB です。`cap.set_gain(6.0, restart_stream=True)` で撮影を一時停止してから変更できます。露光とゲインはそれぞれ必要なときに変更できます。
 - `Gain` が整数型の機種では整数値を指定します。
-- `cap.set_flip(horizontal=True, vertical=True)` で撮影を一時停止し、左右・上下の反転を設定して再開します。180 度回して設置する場合は両方を有効にします。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。ソフトウェア側の設定は同じインスタンスの自動再接続後も有効です。デバイス状態 JSON には保存されないため、新しいインスタンスの作成時や `load_properties()` で JSON を読み込んだ後は、必要なソフトウェア反転を再度指定してください。
-- `cap.save_properties("camera_config.json")` でカメラの識別情報と設定を保存します。`MyVideoCapture(config_file_path="camera_config.json")` または `cap.load_properties("camera_config.json")` で、保存されたカメラと設定を復元します。
+- `cap.set_flip(horizontal=True, vertical=True)` で撮影を一時停止し、左右・上下の反転を設定して再開します。180 度回して設置する場合は両方を有効にします。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。片軸の反転も設定ファイルに保存できます。
+- `cap.set_rotation(180)` は左右・上下を反転し、`cap.set_rotation(0)` は両方を解除します。
+- プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `RuntimeError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
+- `cap.get_exposure_ms()` と `cap.get_gain()` は、`value`、`minimum`、`maximum`、`increment`、`type`（`"float"` または `"int"`）、`auto` を持つ辞書を返します。露光の数値はすべて ms です。固定刻みがなければ `increment` は `None` です。`auto` はカメラの列挙名（例 `"Off"`）、旧型では真偽値、未対応なら `None` です。
+- ホワイトバランス、ガンマ、フレームレート、トリガーなどは `cap.get_property_info(name)` で確認できます。上記の数値情報に加え、列挙型の利用可能な `choices` と、現在書き込めないことを示す `read_only` を返します。該当しない値や範囲は `None` です。単位とプロパティ名はカメラに従います。
+
+### 設定ファイル
+
+`cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。
+
+`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `ic4.IC4Exception` になります。
 
 IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。
 

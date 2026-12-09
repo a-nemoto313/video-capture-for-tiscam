@@ -1,3 +1,4 @@
+import json
 import unittest
 from contextlib import ExitStack
 from gc import collect
@@ -111,12 +112,90 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.grabber.device_open_from_state_file.side_effect = [error, None]
         with TemporaryDirectory() as folder:
             config = Path(folder) / "camera.json"
-            config.touch()
+            config.write_text("{}", encoding="utf8")
             with self.assertRaises(ic4.IC4Exception):
                 camera.load_properties(config)
             self.assertEqual(camera._software_flip_axes, (0,))
             camera.load_properties(config)
             self.assertEqual(camera._software_flip_axes, ())
+
+    def test_config_errors_at_both_entry_points(self):
+        camera = MyVideoCapture()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for open_config in (MyVideoCapture, camera.load_properties):
+                with self.assertRaises(FileNotFoundError):
+                    open_config(path)
+                path.write_text("{", encoding="utf8")
+                with self.assertRaises(ic4.IC4Exception):
+                    open_config(path)
+                path.write_text('{"serial":"camera-b"}', encoding="utf8")
+                self.grabber.device_open_from_state_file.side_effect = ic4.IC4Exception(
+                    ic4.ErrorCode.DeviceInvalid, "camera-b missing"
+                )
+                with self.assertRaises(ic4.IC4Exception) as caught:
+                    open_config(path)
+                self.assertEqual(caught.exception.code, ic4.ErrorCode.DeviceInvalid)
+                path.unlink()
+
+    def test_rotation_config_restores_software_axes(self):
+        self.properties.get_value_bool.side_effect = ic4.IC4Exception(
+            ic4.ErrorCode.GenICamFeatureNotFound, "reverse"
+        )
+        self.grabber.device_save_state.return_value = bytearray(b"device state")
+        self.snap_sink.side_effect = lambda **kwargs: Mock()
+        camera = MyVideoCapture()
+        camera.set_rotation(180)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            camera.save_properties(path)
+            config = json.loads(path.read_bytes())
+            self.assertEqual(config["rotation"], 180)
+            other = MyVideoCapture(path)
+            self.assertEqual(other._software_flip_axes, (0, 1))
+            config["rotation"] = 0
+            path.write_text(json.dumps(config), encoding="utf8")
+            other.load_properties(path)
+            self.assertEqual(other._software_flip_axes, ())
+
+    def test_nonblocking_dialog_keeps_reading_and_remembers_changes(self):
+        entered, dismissed, saved = Event(), Event(), Event()
+        camera = MyVideoCapture(auto_reconnect=True)
+        self.addCleanup(camera.release)
+        self.grabber.device_save_state.side_effect = lambda: saved.set() or bytearray(b"adjusted")
+
+        def show(*args, **kwargs):
+            entered.set()
+            dismissed.wait(2)
+
+        with patch.object(ic4, "Dialogs", create=True) as dialogs, patch.object(ic4, "PropertyDialogFlags", create=True):
+            dialogs.grabber_device_properties.side_effect = show
+            try:
+                camera.show_property_dialog(blocking=False)
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(camera.read(1)[0])
+                with self.assertRaises(RuntimeError):
+                    camera.set_gain(1)
+            finally:
+                dismissed.set()
+            self.assertTrue(saved.wait(1))
+
+    def test_getters_use_legacy_exposure_and_integer_gain(self):
+        missing = ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "missing")
+        mismatch = ic4.IC4Exception(ic4.ErrorCode.GenICamTypeMismatch, "integer")
+        self.exposure.increment_mode = ic4.PropertyIncrementMode.INCREMENT
+        self.exposure.increment = 0.0001
+        self.exposure.value = 0.005
+        self.properties.find_float.side_effect = [missing, self.exposure, mismatch]
+        self.properties.get_value_str.side_effect = missing
+        self.properties.get_value_bool.return_value = True
+        gain = Mock(spec=ic4.PropInteger, value=2, minimum=0, maximum=4, increment=1,
+                    increment_mode=ic4.PropertyIncrementMode.INCREMENT)
+        self.properties.find_integer.return_value = gain
+        camera = MyVideoCapture()
+        info = camera.get_exposure_ms()
+        self.assertEqual((info["value"], info["increment"], info["auto"]), (5, 0.1, True))
+        self.assertEqual(camera.get_gain(), dict(type="int", value=2, minimum=0, maximum=4, increment=1, auto=True))
 
     def test_timeout_does_not_indicate_camera_loss(self):
         camera = MyVideoCapture()
@@ -785,8 +864,11 @@ class MyVideoCaptureTest(unittest.TestCase):
             try:
                 self.assertTrue(shown.wait(timeout=2))
                 self.assertEqual(camera.width, 640)
-                camera.save_properties("unused.json")
-                self.grabber.device_save_state_to_file.assert_called_once_with("unused.json")
+                self.grabber.device_save_state.return_value = bytearray(b"state")
+                with TemporaryDirectory() as folder:
+                    config = Path(folder) / "camera.json"
+                    camera.save_properties(config)
+                    self.assertIn("ic4_state", json.loads(config.read_bytes()))
                 self.assertTrue(dialog.is_alive())
                 self.grabber.is_device_valid = False
                 (notify,) = self.grabber.event_add_device_lost.call_args.args
@@ -798,7 +880,7 @@ class MyVideoCaptureTest(unittest.TestCase):
 
         self.assertFalse(dialog.is_alive())
         self.assertEqual(dialog_errors, [])
-        self.grabber.device_save_state.assert_called_once()
+        self.assertEqual(self.grabber.device_save_state.call_count, 2)
         self.assertTrue(reconnected.wait(timeout=2))
 
     def test_context_manager_releases_camera_after_an_exception(self):
