@@ -74,7 +74,7 @@ class MyVideoCapture:
         self._sink: Optional[ic4.SnapSink] = None
         self._software_flip_axes: Tuple[int, ...] = ()
         self._output_format = ic4.PixelFormat.BGR8
-        self._expand_mono = False
+        self._expand_mono8_to_bgr8 = False
         self._on_disconnect = on_disconnect
         self._on_reconnect = on_reconnect
         self._device_lost_token: Optional[ic4.Grabber.DeviceLostNotificationToken] = None
@@ -165,7 +165,7 @@ class MyVideoCapture:
             return False, None
 
         # フレーム待機中も別スレッドからストリームを閉じられるようにする。
-        expand_mono = self._expand_mono
+        expand_mono8_to_bgr8 = self._expand_mono8_to_bgr8
         output_format = self._output_format
         while sink is self._sink and self.is_connected:
             try:
@@ -184,7 +184,7 @@ class MyVideoCapture:
 
             try:
                 axes = self._software_flip_axes
-                if expand_mono:
+                if expand_mono8_to_bgr8:
                     mono = buffer.numpy_wrap()
                     if axes:
                         mono = np.flip(mono, axis=axes)
@@ -614,7 +614,7 @@ class MyVideoCapture:
         """指定形式で撮影を開始し、必要に応じてモノクロ入力を Mono8 経由で BGR 化する。"""
         output_format = self._output_format if requested is None else requested
         sink = ic4.SnapSink(accepted_pixel_formats=[output_format])
-        expand_mono = False
+        expand_mono8_to_bgr8 = False
         try:
             self._grabber.stream_setup(sink)
         except ic4.IC4Exception as error:
@@ -625,9 +625,9 @@ class MyVideoCapture:
                 raise
             sink = ic4.SnapSink(accepted_pixel_formats=[ic4.PixelFormat.Mono8])
             self._grabber.stream_setup(sink)
-            expand_mono = True
+            expand_mono8_to_bgr8 = True
         with self._stream_changed:
-            self._expand_mono = expand_mono
+            self._expand_mono8_to_bgr8 = expand_mono8_to_bgr8
             self._output_format = output_format
             self._sink = sink
             self._stream_changed.notify_all()
