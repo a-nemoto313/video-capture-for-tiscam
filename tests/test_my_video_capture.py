@@ -10,6 +10,7 @@ from unittest.mock import Mock, call, patch
 from weakref import ref
 
 import imagingcontrol4 as ic4
+import numpy as np
 
 from my_video_capture import MyVideoCapture
 
@@ -34,12 +35,56 @@ class MyVideoCaptureTest(unittest.TestCase):
 
         patches = ExitStack()
         self.addCleanup(patches.close)
+        self.properties.get_value_int.return_value = ic4.PixelFormat.Mono12p.value
+        self.transforms = patches.enter_context(patch.object(
+            ic4.PixelFormat, "enum_transforms", return_value=[ic4.PixelFormat.Mono8, ic4.PixelFormat.Mono16],
+        ))
         patches.enter_context(patch.object(ic4.Library, "get_version_info"))
         self.devices = patches.enter_context(patch.object(ic4.DeviceEnum, "devices", return_value=[self.device]))
         patches.enter_context(patch.object(ic4, "Grabber", return_value=self.grabber))
         self.snap_sink = patches.enter_context(
             patch.object(ic4, "SnapSink", side_effect=[self.original_sink, self.new_sink])
         )
+
+    def test_mono12p_default_output_expands_luminance_to_bgr(self):
+        self.properties.get_value_str.return_value = "Mono12p"
+        self.grabber.stream_setup.side_effect = [
+            ic4.IC4Exception(ic4.ErrorCode.ConversionNotSupported, "Mono12p"), None,
+        ]
+        camera = MyVideoCapture()
+        raw = np.arange(6, dtype=np.uint8).reshape(2, 3, 1)
+        self.new_sink.snap_single.return_value.numpy_wrap.return_value = raw
+        ok, frame = camera.read()
+        self.assertTrue(ok)
+        np.testing.assert_array_equal(frame, raw.repeat(3, axis=2))
+        self.assertTrue(frame.flags.c_contiguous)
+
+    def test_output_choices_follow_input_without_stopping_capture(self):
+        camera = MyVideoCapture()
+        self.assertEqual(camera.available_output_formats(), ("BGR8", "Mono16", "Mono8"))
+        self.properties.get_value_int.return_value = ic4.PixelFormat.BayerRG8.value
+        self.transforms.return_value = [ic4.PixelFormat.BGR8, ic4.PixelFormat.BGRa8]
+        self.assertEqual(camera.available_output_formats(), ("BGR8", "BGRa8", "BayerRG8"))
+        with self.assertRaises(ValueError):
+            camera.set_output_format("Mono16")
+        self.grabber.stream_stop.assert_not_called()
+        camera.set_output_format("BGRa8")
+        rgba = np.arange(24, dtype=np.uint8).reshape(2, 3, 4)
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = rgba
+        np.testing.assert_array_equal(camera.read()[1], rgba)
+
+    def test_failed_output_switch_restores_previous_stream(self):
+        camera = MyVideoCapture()
+        restored = Mock()
+        self.snap_sink.side_effect = [self.new_sink, restored]
+        self.grabber.stream_setup.side_effect = [
+            ic4.IC4Exception(ic4.ErrorCode.ConversionNotSupported, "Mono16"), None,
+        ]
+        with self.assertRaises(ic4.IC4Exception):
+            camera.set_output_format("Mono16")
+        expected = np.zeros((2, 3, 3), dtype=np.uint8)
+        restored.snap_single.return_value.numpy_copy.return_value = expected
+        self.assertIs(camera.read()[1], expected)
 
     def test_timeout_does_not_indicate_camera_loss(self):
         camera = MyVideoCapture()
@@ -166,10 +211,24 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.grabber.stream_stop.assert_called_once()
         self.grabber.stream_setup.assert_called_with(self.new_sink)
 
+    def test_flip_combines_hardware_horizontal_and_software_vertical(self):
+        camera = MyVideoCapture()
+        missing = ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "ReverseY")
+        self.properties.get_value_bool.side_effect = [False, missing]
+        camera.set_flip(horizontal=True, vertical=True)
+        self.properties.set_value.assert_called_once_with(ic4.PropId.REVERSE_X, True)
+        raw = np.arange(18, dtype=np.uint8).reshape(2, 3, 3)
+        self.new_sink.snap_single.return_value.numpy_wrap.return_value = raw
+        ok, frame = camera.read(timeout_ms=100)
+        self.assertTrue(ok)
+        np.testing.assert_array_equal(frame, raw[::-1])
+        self.assertTrue(frame.flags.c_contiguous)
+        self.assertFalse(np.shares_memory(frame, raw))
+
     def test_flip_restores_first_axis_when_second_write_fails(self):
         camera = MyVideoCapture()
         self.properties.get_value_bool.return_value = False
-        error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseY")
+        error = ic4.IC4Exception(ic4.ErrorCode.GenICamDeviceError, "ReverseY")
         self.properties.set_value.side_effect = [None, error, None]
         with self.assertRaises(ic4.IC4Exception):
             camera.set_flip(horizontal=True, vertical=True)
@@ -182,7 +241,7 @@ class MyVideoCaptureTest(unittest.TestCase):
     def test_flip_preserves_write_error_when_rollback_fails(self):
         camera = MyVideoCapture()
         self.properties.get_value_bool.return_value = False
-        write_error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseY")
+        write_error = ic4.IC4Exception(ic4.ErrorCode.GenICamDeviceError, "ReverseY")
         rollback_error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseX")
         self.properties.set_value.side_effect = [None, write_error, rollback_error]
         with self.assertLogs(MyVideoCapture.__module__, level="ERROR") as logs:

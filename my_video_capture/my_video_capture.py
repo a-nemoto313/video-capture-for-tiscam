@@ -7,12 +7,25 @@ from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from weakref import ref
 
+from typing import Optional, Tuple
+
 import imagingcontrol4 as ic4
+import numpy as np
 
 
 _library_lock = Lock()
 _logger = logging.getLogger(__name__)
 _missing_feature_codes = (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented)
+
+# IC4 の numpy_wrap / numpy_copy が配列化できる形式に限る。パック形式は変換先から選ぶ。
+_array_formats = {
+    "Mono8", "Mono16", "BGR8", "BGRa8", "BGRa16",
+    "BayerBG8", "BayerGB8", "BayerGR8", "BayerRG8",
+    "BayerBG16", "BayerGB16", "BayerGR16", "BayerRG16",
+    "PolarizedMono8", "PolarizedMono16", "PolarizedBayerBG8", "PolarizedBayerBG16",
+    "PolarizedADIMono8", "PolarizedADIMono16", "PolarizedADIRGB8", "PolarizedADIRGB16",
+    "PolarizedQuadMono8", "PolarizedQuadMono16", "PolarizedQuadBG8", "PolarizedQuadBG16",
+}
 
 
 class MyVideoCapture:
@@ -47,6 +60,9 @@ class MyVideoCapture:
         self._grabber = ic4.Grabber()
         self._stream_changed = Condition()
         self._sink = None
+        self._software_flip_axes: Tuple[int, ...] = ()
+        self._output_format = ic4.PixelFormat.BGR8
+        self._expand_mono = False
         self._on_disconnect = on_disconnect
         self._on_reconnect = on_reconnect
         self._device_lost_token = None
@@ -97,8 +113,8 @@ class MyVideoCapture:
             timeout_ms: 待機時間（ミリ秒）。自動再接続の待ち時間を含む。-1 は無期限。
 
         Returns:
-            tuple: 成功時は (True, BGR の uint8 配列)、タイムアウト、切断、ストリーム停止時は
-                (False, None)。カメラの接続状態は is_connected で確認できる。
+            成功時は (True, frame)。既定は BGR の uint8 配列。モノクロ指定時は2次元配列。
+            取得できなければ (False, None)。自動再接続中は指定した期限まで復帰を待つ。
 
         Raises:
             ValueError: 待機時間が -1 未満の場合。
@@ -132,6 +148,8 @@ class MyVideoCapture:
             return False, None
 
         # フレーム待機中も別スレッドからストリームを閉じられるようにする。
+        expand_mono = self._expand_mono
+        output_format = self._output_format
         while sink is self._sink and self.is_connected:
             try:
                 buffer = sink.snap_single(1000 if timeout_ms == -1 else timeout_ms)
@@ -148,7 +166,19 @@ class MyVideoCapture:
                 raise
 
             try:
-                frame = buffer.numpy_copy()
+                axes = self._software_flip_axes
+                if expand_mono:
+                    mono = buffer.numpy_wrap()
+                    if axes:
+                        mono = np.flip(mono, axis=axes)
+                    frame = np.broadcast_to(mono, (*mono.shape[:2], 3)).copy(order="C")
+                elif axes:
+                    # SDK バッファの寿命内に反転し、返却用の連続配列へ一度だけコピーする。
+                    frame = np.flip(buffer.numpy_wrap(), axis=axes).copy(order="C")
+                else:
+                    frame = buffer.numpy_copy()
+                if output_format != ic4.PixelFormat.BGR8 and frame.shape[2] == 1:
+                    frame = frame[:, :, 0]
             finally:
                 buffer.release()
 
@@ -256,8 +286,57 @@ class MyVideoCapture:
             restart_stream=restart_stream,
         )
 
-    def set_flip(self, *, horizontal=None, vertical=None):
-        """撮影を一時停止してカメラの反転設定を変更する。
+    def available_output_formats(self) -> Tuple[str, ...]:
+        """現在の入力から read() で取得できる出力形式名を返す。"""
+        with self._lock:
+            if not self.is_connected:
+                raise ConnectionError("カメラに接続されていません。")
+            return self._available_output_formats()
+
+    def _available_output_formats(self) -> Tuple[str, ...]:
+        """入力と SDK の変換先から NumPy 配列として返せる形式を求める。"""
+        source = ic4.PixelFormat(self._grabber.device_property_map.get_value_int("PixelFormat"))
+        targets = {source, *ic4.PixelFormat.enum_transforms(source)}
+        if source.name.startswith("Mono") and ic4.PixelFormat.Mono8 in targets:
+            targets.add(ic4.PixelFormat.BGR8)
+        return tuple(sorted(f.name for f in targets if isinstance(f, ic4.PixelFormat) and f.name in _array_formats))
+
+    def set_output_format(self, pixel_format: str) -> None:
+        """撮影を一時停止し、read() が返す配列の形式を切り替える。
+
+        Args:
+            pixel_format: available_output_formats() に含まれる形式名。
+
+        Raises:
+            ValueError: 未定義の形式を指定した場合。
+            ConnectionError: カメラに接続されていない場合。
+            ic4.IC4Exception: カメラの入力を指定形式に変換できない場合など。
+        """
+        with self._lock:
+            self._check_dialog_closed()
+            if not self.is_connected:
+                raise ConnectionError("カメラに接続されていません。")
+            available = self._available_output_formats()
+            if pixel_format not in available:
+                raise ValueError(f"現在の入力で選べる出力形式は {', '.join(available)} です。")
+            requested = ic4.PixelFormat[pixel_format]
+            if requested == self._output_format and self._sink is not None:
+                return
+            if self._grabber.is_streaming:
+                self._grabber.stream_stop()
+            self._sink = None
+            try:
+                self._start_stream(requested)
+            except ic4.IC4Exception:
+                if self.is_connected:
+                    self._start_stream()
+                raise
+            finally:
+                if self._sink is None and self._reconnect_event is not None:
+                    self._reconnect_event.set()
+
+    def set_flip(self, *, horizontal: Optional[bool] = None, vertical: Optional[bool] = None) -> None:
+        """撮影を一時停止して反転を設定し、カメラが対応しない軸は取得時に反転する。
 
         Args:
             horizontal: 左右反転の有効・無効。None なら現在値を保持する。
@@ -265,7 +344,7 @@ class MyVideoCapture:
 
         Raises:
             TypeError: 軸の指定が bool または None 以外の場合。
-            ic4.IC4Exception: 指定した軸が未対応の場合や設定に失敗した場合。
+            ic4.IC4Exception: デバイスへのアクセスやストリームの再開などに失敗した場合。
         """
         axes = {ic4.PropId.REVERSE_X: horizontal, ic4.PropId.REVERSE_Y: vertical}
         requested = {axis: value for axis, value in axes.items() if value is not None}
@@ -276,20 +355,32 @@ class MyVideoCapture:
 
         with self._camera_setting_change("反転設定", restart_stream=True):
             properties = self._grabber.device_property_map
-            previous = {axis: properties.get_value_bool(axis) for axis in requested}
+            software_axes = set(self._software_flip_axes)
             changed = []
             try:
                 for axis, value in requested.items():
-                    if previous[axis] != value:
-                        properties.set_value(axis, value)
-                        changed.append(axis)
-            except ic4.IC4Exception:
-                for axis in reversed(changed):
+                    dimension = 1 if axis == ic4.PropId.REVERSE_X else 0
+                    current = False
                     try:
-                        properties.set_value(axis, previous[axis])
+                        current = properties.get_value_bool(axis)
+                        if current != value:
+                            properties.set_value(axis, value)
+                            changed.append((axis, current))
+                    except ic4.IC4Exception as error:
+                        if error.code not in _missing_feature_codes:
+                            raise
+                        if current != value:
+                            software_axes.add(dimension)
+                            continue
+                    software_axes.discard(dimension)
+            except ic4.IC4Exception:
+                for axis, previous in reversed(changed):
+                    try:
+                        properties.set_value(axis, previous)
                     except ic4.IC4Exception:
-                        _logger.exception("反転設定 %s を元の値 %s に戻せませんでした。", axis, previous[axis])
+                        _logger.exception("反転設定 %s を元の値 %s に戻せませんでした。", axis, previous)
                 raise
+            self._software_flip_axes = tuple(sorted(software_axes))
 
     def show_property_dialog(self):
         """Windows 標準の IC4 カメラ設定ダイアログを開く。
@@ -474,11 +565,25 @@ class MyVideoCapture:
                 return properties.find_integer(property_id), scale
             raise
 
-    def _start_stream(self):
-        """OpenCV で扱える BGR8 のストリームを開始する。"""
-        sink = ic4.SnapSink(accepted_pixel_formats=[ic4.PixelFormat.BGR8])
-        self._grabber.stream_setup(sink)
+    def _start_stream(self, requested: Optional[ic4.PixelFormat] = None) -> None:
+        """指定形式で撮影を開始し、必要に応じてモノクロ入力を Mono8 経由で BGR 化する。"""
+        output_format = self._output_format if requested is None else requested
+        sink = ic4.SnapSink(accepted_pixel_formats=[output_format])
+        expand_mono = False
+        try:
+            self._grabber.stream_setup(sink)
+        except ic4.IC4Exception as error:
+            if (error.code != ic4.ErrorCode.ConversionNotSupported
+                    or output_format != ic4.PixelFormat.BGR8
+                    or not self._grabber.device_property_map.get_value_str("PixelFormat").startswith("Mono")
+                    or "Mono8" not in self._available_output_formats()):
+                raise
+            sink = ic4.SnapSink(accepted_pixel_formats=[ic4.PixelFormat.Mono8])
+            self._grabber.stream_setup(sink)
+            expand_mono = True
         with self._stream_changed:
+            self._expand_mono = expand_mono
+            self._output_format = output_format
             self._sink = sink
             self._stream_changed.notify_all()
 
