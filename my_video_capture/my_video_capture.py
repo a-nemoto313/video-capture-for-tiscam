@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
-from typing import Any, Callable, Dict, Iterator, Literal, Optional, SupportsIndex, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, SupportsIndex, Tuple, Type, Union
 from weakref import ReferenceType, ref
 
 import imagingcontrol4 as ic4
@@ -38,6 +38,26 @@ _array_formats = {
 }
 
 
+def _init_library() -> None:
+    """カメラの列挙と撮影でプロセス共通の SDK 初期化を共有する。"""
+    with _library_lock:
+        try:
+            ic4.Library.get_version_info(ic4.VersionInfoFlags.IC4)
+        except RuntimeError:
+            ic4.Library.init()
+
+
+def list_devices() -> List[Dict[str, str]]:
+    """設定ファイルを作成する際に、接続中のカメラを列挙する。
+
+    Returns:
+        カメラごとの型番（model_name）とシリアル番号（serial）を持つ辞書のリスト。
+        カメラを検出できなければ空のリスト。
+    """
+    _init_library()
+    return [{"model_name": item.model_name, "serial": item.serial} for item in ic4.DeviceEnum.devices()]
+
+
 def _validate_rotation(rotation: int) -> None:
     """設定ファイルと API で使用できる回転角を確認する。"""
     if type(rotation) is not int or rotation not in (0, 180):
@@ -51,6 +71,7 @@ class MyVideoCapture:
         self,
         config_file_path: _Path = "",
         *,
+        device: Optional[str] = None,
         on_disconnect: Optional[_Callback] = None,
         auto_reconnect: bool = False,
         on_reconnect: Optional[_Callback] = None,
@@ -58,12 +79,14 @@ class MyVideoCapture:
         """カメラを開いて画像取得を開始する。
 
         Args:
-            config_file_path: ライブラリ設定または IC4 のデバイス状態 JSON。省略時は最初のカメラを開く。
+            config_file_path: ライブラリ設定または IC4 のデバイス状態 JSON。
+            device: 開くカメラのシリアル番号。設定ファイルとは排他。両方省略すると最初のカメラを開く。
             on_disconnect: カメラが切断されたときに別スレッドで呼ぶ引数なしの関数。省略時は通知しない。
             auto_reconnect: True の場合は同じカメラが戻ったときに最新の設定を復元し、画像取得を再開する。
             on_reconnect: 自動再接続で画像取得を再開したときに別スレッドで呼ぶ引数なしの関数。
 
         Raises:
+            ValueError: 設定ファイルとシリアル番号を同時に指定した場合。
             TypeError: 通知用の引数が呼び出せるオブジェクトでない場合。
             FileNotFoundError: 指定した設定ファイルが存在しない場合。
             ConnectionError: 設定を指定せずに起動し、IC4 対応デバイスが見つからなかった場合。
@@ -73,12 +96,9 @@ class MyVideoCapture:
             if callback is not None and not callable(callback):
                 raise TypeError(f"{name} には引数なしの関数を指定してください。")
 
-        # IC4 の初期化はプロセス全体で共有されるため、カメラを閉じる際も維持する。
-        with _library_lock:
-            try:
-                ic4.Library.get_version_info(ic4.VersionInfoFlags.IC4)
-            except RuntimeError:
-                ic4.Library.init()
+        if config_file_path and device is not None:
+            raise ValueError("config_file_path と device はどちらか一方を指定してください。")
+        _init_library()
 
         self._lock = Lock()
         self._grabber = ic4.Grabber()
@@ -104,6 +124,12 @@ class MyVideoCapture:
                     self._open_config(path, self._read_config(path))
                 else:
                     devices = ic4.DeviceEnum.devices()
+                    if device is not None:
+                        devices = [item for item in devices if item.serial == device]
+                        if not devices:
+                            raise ConnectionError(f"シリアル番号 {device!r} のカメラが見つかりません。")
+                        if len(devices) > 1:
+                            raise ConnectionError(f"シリアル番号 {device!r} のカメラを一意に特定できません。")
                     if not devices:
                         raise ConnectionError("IC4 対応カメラが見つかりません。")
                     self._grabber.device_open(devices[0])
@@ -216,6 +242,30 @@ class MyVideoCapture:
                 return True, frame
         return False, None
 
+    def restart_stream(self) -> None:
+        """接続中のカメラで、現在の出力形式のまま撮影を停止・再開する。
+
+        フレームが途絶えたときに呼び、再開後の read() で復帰を確認する。
+        新しいストリームの開始に失敗した場合、auto_reconnect が有効なら再接続を試みる。
+
+        Raises:
+            ConnectionError: カメラに接続されていない場合。
+            RuntimeError: カメラの設定画面が開いている場合。
+            ic4.IC4Exception: ストリームの停止または再開に失敗した場合。
+        """
+        with self._lock:
+            self._check_dialog_closed()
+            if not self.is_connected:
+                raise ConnectionError("カメラに接続されていません。")
+            if self._grabber.is_streaming:
+                self._grabber.stream_stop()
+            self._sink = None
+            try:
+                self._start_stream()
+            finally:
+                if self._sink is None and self._reconnect_event is not None:
+                    self._reconnect_event.set()
+
     def release(self) -> None:
         """画像取得と通知を終了する。設定画面の表示中は、画面を閉じた後にデバイスを閉じる。"""
         with self._lock:
@@ -223,6 +273,9 @@ class MyVideoCapture:
 
     def save_properties(self, file_path: _Path) -> None:
         """デバイス状態と画像の向きを同じ JSON に保存する。
+
+        通常は rotation に 0 または 180 を保存する。片軸だけの反転は回転角で
+        表現できないため、flip に左右・上下の順で真偽値を保存する。
 
         Args:
             file_path: 保存先のパス。
@@ -334,8 +387,8 @@ class MyVideoCapture:
 
         Args:
             exposure_ms: 露光時間（ミリ秒）。
-            restart_stream: True の場合は画像取得を止めて露光を設定し、新しいストリームで再開する。
-                False の場合は画像取得を続けたまま設定する。
+            restart_stream: True なら撮影を停止して露光を設定する。次の read() で
+                変更前のストリームの画像を受け取りたくない場合に使う。既定は撮影を継続する。
 
         Raises:
             ValueError: 露光時間が設定範囲外の場合。
@@ -359,8 +412,8 @@ class MyVideoCapture:
 
         Args:
             gain: カメラの Gain プロパティが使用する単位で指定するゲイン値。
-            restart_stream: True の場合は画像取得を止めてゲインを設定し、新しいストリームで再開する。
-                False の場合は画像取得を続けたまま設定する。
+            restart_stream: True なら撮影を停止してゲインを設定する。次の read() で
+                変更前のストリームの画像を受け取りたくない場合に使う。既定は撮影を継続する。
 
         Raises:
             ValueError: ゲインが設定範囲外の場合や、整数型のゲインに小数を指定した場合。
@@ -392,7 +445,15 @@ class MyVideoCapture:
             self._grabber.device_property_map.set_value(name, value)
 
     def get_property_info(self, name: str) -> Dict[str, Any]:
-        """指定したプロパティの型、値、範囲、選択肢と書き込み制限を返す。"""
+        """デバイスプロパティの値と設定条件を取得する。
+
+        Args:
+            name: カメラが公開するプロパティ名。
+
+        Returns:
+            型、現在値、書き込み制限、数値の範囲と刻み幅、列挙型の選択肢を持つ辞書。
+            該当しない範囲や選択肢は None。
+        """
         with self._lock:
             prop = self._grabber.device_property_map.find(name)
             kind = prop.type.name.lower()
@@ -448,7 +509,14 @@ class MyVideoCapture:
             return info
 
     def available_output_formats(self) -> Tuple[str, ...]:
-        """現在の入力から read() で取得できる出力形式名を返す。"""
+        """撮影を続けながら、現在の入力で選べる出力形式を調べる。
+
+        Returns:
+            read() で NumPy 配列として取得できる形式名のタプル。
+
+        Raises:
+            ConnectionError: カメラに接続されていない場合。
+        """
         with self._lock:
             if not self.is_connected:
                 raise ConnectionError("カメラに接続されていません。")
@@ -475,11 +543,15 @@ class MyVideoCapture:
     def set_output_format(self, pixel_format: str) -> None:
         """撮影を一時停止し、read() が返す配列の形式を切り替える。
 
+        OpenCV 向けの既定は BGR8。モノクロの階調を Mono16 で取得する場合や、
+        Bayer 配列を利用側で処理する場合に切り替える。
+
         Args:
             pixel_format: available_output_formats() に含まれる形式名。
 
         Raises:
-            ValueError: 未定義の形式を指定した場合。
+            ValueError: 現在の入力で選べない形式を指定した場合。
+            RuntimeError: カメラの設定画面が開いている場合。
             ConnectionError: カメラに接続されていない場合。
             ic4.IC4Exception: カメラの入力を指定形式に変換できない場合など。
         """
@@ -512,12 +584,17 @@ class MyVideoCapture:
     def set_flip(self, *, horizontal: Optional[bool] = None, vertical: Optional[bool] = None) -> None:
         """撮影を一時停止して反転を設定し、カメラが対応しない軸は取得時に反転する。
 
+        鏡像の補正など、左右・上下を個別に変更するときに使う。
+        カメラの取り付け方向を 0 度または 180 度に合わせるには set_rotation() を使う。
+
         Args:
             horizontal: 左右反転の有効・無効。None なら現在値を保持する。
             vertical: 上下反転の有効・無効。None なら現在値を保持する。
 
         Raises:
             TypeError: 軸の指定が bool または None 以外の場合。
+            RuntimeError: カメラの設定画面が開いている場合。
+            ConnectionError: 反転設定の変更後に接続が失われた場合。
             ic4.IC4Exception: デバイスへのアクセスやストリームの再開などに失敗した場合。
         """
         axes = {ic4.PropId.REVERSE_X: horizontal, ic4.PropId.REVERSE_Y: vertical}
@@ -531,7 +608,14 @@ class MyVideoCapture:
             self._apply_flip(requested)
 
     def set_rotation(self, rotation: int) -> None:
-        """画像の向きを 0 度または 180 度に設定する。"""
+        """カメラの取り付け方向に合わせて画像を回転する。
+
+        Args:
+            rotation: 回転角（度）。0 で両軸の反転を解除し、180 で両軸を反転する。
+
+        Raises:
+            ValueError: 回転角が整数の 0 または 180 以外の場合。
+        """
         _validate_rotation(rotation)
         self.set_flip(horizontal=rotation == 180, vertical=rotation == 180)
 
@@ -619,17 +703,13 @@ class MyVideoCapture:
                     if self._reconnect_event is not None:
                         self._reconnect_event.set()
 
-    def refresh_reconnect_state(self) -> None:
-        """SDK 経由で直接変更した設定を、自動再接続で復元する状態に反映する。"""
+    def list_available_properties(self) -> List[str]:
+        """カメラが公開している利用可能なプロパティの名前を返す。"""
         with self._lock:
-            self._remember_camera_state()
-
-    def list_available_properties(self) -> None:
-        """カメラが公開している利用可能なプロパティの名前を表示する。"""
-        with self._lock:
-            for prop in self._grabber.device_property_map.all:
-                if prop.is_available and prop.type != ic4.PropertyType.CATEGORY:
-                    print(prop.name)
+            return [
+                prop.name for prop in self._grabber.device_property_map.all
+                if prop.is_available and prop.type != ic4.PropertyType.CATEGORY
+            ]
 
     @property
     def is_connected(self) -> bool:

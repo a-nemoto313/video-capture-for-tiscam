@@ -14,12 +14,14 @@ python -m pip install . opencv-python
 
 ## クイックスタート
 
+通常は、使用するカメラの設定ファイルを指定して起動します。次の例は、保存済みの `camera.json` に記録されたカメラを開き、撮影設定と画像の向きを復元します。
+
 ```python
 import cv2
 
-from my_video_capture.my_video_capture import MyVideoCapture
+from my_video_capture import MyVideoCapture
 
-cap = MyVideoCapture()
+cap = MyVideoCapture(config_file_path="camera.json")
 try:
     cv2.namedWindow("cam")
     while True:
@@ -36,15 +38,41 @@ finally:
     cv2.destroyAllWindows()
 ```
 
-設定ファイルを省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
+設定ファイルとシリアル番号を両方省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
 
 `cap.available_output_formats()` は、接続したカメラの現在の入力形式と IC4 の変換能力から、NumPy 配列で取得できる出力形式名を返します。撮影中に一覧を確認できます。たとえば一覧に `"Mono16"` があれば、`cap.set_output_format("Mono16")` で、以降の `read()` は2次元の `uint16` 配列を返します。`"Mono8"` は2次元の `uint8`、`"BGR8"` は既定の3チャンネルに戻します。形式を変更すると撮影を再開します。モノクロ入力から BGR8 へ直接変換できず、Mono8 が利用できる場合は、Mono8 の輝度値を B・G・R に複製します。出力形式はインスタンス単位の設定です。
+
+初めて設定ファイルを作るときは、`list_devices()` で対象のシリアル番号を確認し、その個体の設定を保存できます。
+
+```python
+from my_video_capture import MyVideoCapture, list_devices
+
+print(list_devices())  # 例: [{"model_name": "DFK ...", "serial": "01234567"}]
+with MyVideoCapture(device="01234567") as cap:
+    cap.show_property_dialog()
+    cap.save_properties("camera.json")
+```
+
+指定した個体を特定できなければ `ConnectionError` になります。設定ファイルには対象個体が記録されるため、`config_file_path` と `device` の同時指定は `ValueError` になります。SDK の例外は `from my_video_capture import IC4Exception` で捕捉できます。
 
 OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるように、上の例のように `timeout_ms` を指定してください。`auto_reconnect=True` で既定の `read()` を使うと、切断中も復帰まで無期限に待機します。
 
 `read()` が失敗したときに `cap.is_connected` が `False` なら、切断などでカメラにアクセスできない状態です。カメラの接続状態は撮影停止中も確認できます。
 
 ## 切断通知
+
+カメラが接続中のまま画像が届かなくなった場合は、`cap.restart_stream()` で現在の出力形式を維持して撮影を停止・再開できます。続く `cap.read(timeout_ms=1000)` で画像が戻ったか確認してください。外部トリガー撮影では再起動後もトリガーが必要です。
+
+連続撮影で通常は 1 秒以内に画像が届く場合の例です。外部トリガーでは、トリガー発行後にフレームを期待する時間に合わせて判定してください。
+
+```python
+ok, frame = cap.read(timeout_ms=1000)
+if not ok and cap.is_connected:
+    cap.restart_stream()
+    ok, frame = cap.read(timeout_ms=1000)
+```
+
+再開に失敗すると例外が呼び出し元に返ります。`auto_reconnect=True` では、新しいストリームを開始できなかった場合に同じカメラへの再接続も開始します。
 
 `MyVideoCapture(on_disconnect=...)` に引数なしの関数を渡すと、`read()` を呼んでいない間も IC4 の切断イベントを受け取れます。関数は別のスレッドで呼ばれます。
 
@@ -68,7 +96,7 @@ finally:
 
 切断中に `cap.read(timeout_ms=1000)` を呼ぶと、再接続とフレーム取得を合わせて最大 1000 ms 待ちます。時間内に撮影が再開し、フレームが届けば画像を返します。時間切れの場合は `(False, None)` を返します。`timeout_ms=-1` は無期限、`timeout_ms=0` は待機なしです。
 
-再接続時は、起動時や公開メソッドで設定を変更したときに保存した最新の状態を復元します。SDK のプロパティマップを直接変更した場合は、変更後に `cap.refresh_reconnect_state()` を呼ぶと、その設定も復元対象になります。
+再接続時は、起動時や公開メソッドで設定を変更したときに保存した最新の状態を復元します。設定画面での変更も、画面を閉じたときに保存します。
 
 ```python
 from my_video_capture import MyVideoCapture
@@ -81,7 +109,7 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 
 ## カメラ設定
 
-- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を表示できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
+- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
 - `cap.set_exposure_ms(5.0)` で撮影を続けたまま自動露光を解除し、手動露光を 5 ms に設定します。
 - `cap.set_exposure_ms(5.0, restart_stream=True)` は撮影を停止して露光を変更し、新しいストリームで再開します。続く `cap.read(timeout_ms=1000)` は再開後のフレームを待ちます。外部トリガーを使う場合はフレームの取得にトリガーが必要です。
 - DirectShow の `Exposure_Auto` と `Exposure` を使う機種も、`set_exposure_ms()` の引数はミリ秒です。
@@ -95,7 +123,7 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 
 `cap.set_property(name, value)` は撮影中に書き込み可能なプロパティを設定します。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。名前、単位、範囲、列挙型の選択肢はカメラに従います。ミリ秒での露光指定や自動モードの解除には、引き続き `set_exposure_ms()` と `set_gain()` を使えます。
 
-画像の向きは `set_flip()` または `set_rotation()` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
+画像の向きは `set_rotation(0)` または `set_rotation(180)` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
 
 `get_property_info()` の `type` は露光・ゲインの取得 API と同様に数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `ic4.IC4Exception` が発生する場合があります。
 

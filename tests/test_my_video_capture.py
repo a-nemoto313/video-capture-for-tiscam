@@ -13,7 +13,7 @@ from weakref import ref
 import imagingcontrol4 as ic4
 import numpy as np
 
-from my_video_capture import MyVideoCapture
+from my_video_capture import IC4Exception, MyVideoCapture, list_devices
 
 
 class MyVideoCaptureTest(unittest.TestCase):
@@ -46,6 +46,34 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.snap_sink = patches.enter_context(
             patch.object(ic4, "SnapSink", side_effect=[self.original_sink, self.new_sink])
         )
+
+    def test_select_device_from_list(self):
+        self.device.serial = "001"
+        self.device.model_name = "Model A"
+        second = SimpleNamespace(serial="002", model_name="Model B")
+        self.devices.return_value = [self.device, second]
+        self.assertEqual(list_devices(), [
+            {"model_name": "Model A", "serial": "001"}, {"model_name": "Model B", "serial": "002"},
+        ])
+        with MyVideoCapture(device="002"):
+            self.grabber.device_open.assert_called_once_with(second)
+
+    def test_device_selection_errors(self):
+        self.devices.return_value = []
+        with self.assertRaises(ConnectionError):
+            MyVideoCapture(device="missing")
+        with self.assertRaises(ValueError):
+            MyVideoCapture("camera.json", device="001")
+        self.grabber.device_open.assert_not_called()
+
+    def test_available_property_names(self):
+        self.properties.all = [
+            SimpleNamespace(name="Gain", is_available=True, type=ic4.PropertyType.FLOAT),
+            SimpleNamespace(name="Gamma", is_available=False, type=ic4.PropertyType.FLOAT),
+            SimpleNamespace(name="Image", is_available=True, type=ic4.PropertyType.CATEGORY),
+        ]
+        with MyVideoCapture() as camera:
+            self.assertEqual(camera.list_available_properties(), ["Gain"])
 
     def test_set_property_updates_reconnect_state_only_after_success(self):
         with MyVideoCapture(auto_reconnect=True) as cap:
@@ -497,6 +525,17 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.properties.set_value.assert_not_called()
         self.assertEqual(self.gain.value, 6.0)
 
+    def test_restart_stream_keeps_device_open_and_reads_from_new_sink(self):
+        with MyVideoCapture() as camera:
+            self.grabber.reset_mock()
+            camera.restart_stream()
+            self.grabber.stream_stop.assert_called_once_with()
+            self.grabber.stream_setup.assert_called_once_with(self.new_sink)
+            self.grabber.device_open.assert_not_called()
+            self.grabber.device_close.assert_not_called()
+            self.assertTrue(camera.read(timeout_ms=100)[0])
+            self.new_sink.snap_single.assert_called_once_with(100)
+
     def test_exposure_restart_discards_frames_from_original_stream(self):
         def stop_stream():
             self.assertEqual(self.exposure.value, 100.0)
@@ -553,6 +592,12 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.original_sink.snap_single.assert_not_called()
 
     def test_failed_exposure_stream_restart_wakes_auto_reconnect(self):
+        self._check_failed_restart(lambda camera: camera.set_exposure_ms(5.0, restart_stream=True), b"5000.0")
+
+    def test_failed_restart_stream_wakes_auto_reconnect(self):
+        self._check_failed_restart(lambda camera: camera.restart_stream(), b"100.0")
+
+    def _check_failed_restart(self, restart, expected_state):
         def start_stream(sink):
             if sink is self.new_sink:
                 self.assertTrue(self.grabber.is_device_valid)
@@ -568,8 +613,8 @@ class MyVideoCaptureTest(unittest.TestCase):
         camera = MyVideoCapture(auto_reconnect=True)
         self.addCleanup(camera.release)
 
-        with self.assertRaises(ic4.IC4Exception) as raised:
-            camera.set_exposure_ms(5.0, restart_stream=True)
+        with self.assertRaises(IC4Exception) as raised:
+            restart(camera)
         self.assertIs(raised.exception, restart_error)
 
         captured = []
@@ -579,7 +624,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             reader.join(timeout=2)
             self.assertFalse(reader.is_alive(), "ストリームの再開失敗後に read() が待ち続けました。")
             self.assertEqual(captured, [(True, frame)])
-            self.grabber.device_open_from_state.assert_called_once_with(bytearray(b"5000.0"))
+            self.grabber.device_open_from_state.assert_called_once_with(bytearray(expected_state))
             self.original_sink.snap_single.assert_not_called()
         finally:
             camera.release()
@@ -777,8 +822,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         initial = bytearray(b"initial")
         loaded = bytearray(b"loaded")
         adjusted = bytearray(b"adjusted")
-        directly_changed = bytearray(b"directly changed")
-        self.grabber.device_save_state.side_effect = [initial, initial, loaded, adjusted, directly_changed]
+        self.grabber.device_save_state.side_effect = [initial, initial, loaded, adjusted]
         camera = MyVideoCapture(auto_reconnect=True)
         self.addCleanup(camera.release)
 
@@ -793,9 +837,6 @@ class MyVideoCaptureTest(unittest.TestCase):
         ):
             camera.show_property_dialog()
         self.assertEqual(camera._reconnect_state, (self.device.unique_name, adjusted))
-
-        camera.refresh_reconnect_state()
-        self.assertEqual(camera._reconnect_state, (self.device.unique_name, directly_changed))
 
     def test_disconnected_read_waits_until_its_timeout(self):
         camera = MyVideoCapture(auto_reconnect=True)
