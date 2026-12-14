@@ -18,6 +18,7 @@ import numpy as np
 
 
 _Path = Union[str, PathLike]
+_Config = Optional[Tuple[bytearray, Optional[Tuple[bool, bool]]]]
 _Callback = Callable[[], object]
 _ReadResult = Union[Tuple[Literal[True], np.ndarray], Tuple[Literal[False], None]]
 _AutoOptions = Tuple[Tuple[str, Union[str, bool]], ...]
@@ -85,15 +86,15 @@ class MyVideoCapture:
         """カメラを開いて画像取得を開始する。
 
         Args:
-            config_file_path: ライブラリ設定または IC4 のデバイス状態 JSON。
-            device: 開くカメラのシリアル番号。設定ファイルとは排他。両方省略すると最初のカメラを開く。
+            config_file_path: ライブラリ設定、IC4 デバイス状態、または IC Capture 4 の設定 JSON。
+            device: 開くカメラのシリアル番号。IC Capture 4 の複数台設定では必須。
             on_disconnect: カメラが切断されたときに別スレッドで呼ぶ引数なしの関数。省略時は通知しない。
             auto_reconnect: True の場合は同じカメラが戻ったときに最新の設定を復元し、画像取得を再開する。
             on_reconnect: 自動再接続で画像取得を再開したときに別スレッドで呼ぶ引数なしの関数。
 
         Raises:
-            ValueError: 設定ファイルとシリアル番号を同時に指定した場合。
-            TypeError: 通知用の引数が呼び出せるオブジェクトでない場合。
+            ValueError: IC Capture 4 以外の設定とシリアル番号を同時に指定した場合。
+            TypeError: device が文字列でも None でもない場合や、通知用の引数が呼び出せない場合。
             FileNotFoundError: 指定した設定ファイルが存在しない場合。
             ConnectionError: 設定を指定せずに起動し、IC4 対応デバイスが見つからなかった場合。
             ic4.IC4Exception: デバイスを開けなかった場合や画像取得を開始できなかった場合。
@@ -102,8 +103,8 @@ class MyVideoCapture:
             if callback is not None and not callable(callback):
                 raise TypeError(f"{name} には引数なしの関数を指定してください。")
 
-        if config_file_path and device is not None:
-            raise ValueError("config_file_path と device はどちらか一方を指定してください。")
+        if device is not None and not isinstance(device, str):
+            raise TypeError("device にはシリアル番号を文字列で指定してください。")
         _init_library()
 
         self._lock = Lock()
@@ -128,7 +129,7 @@ class MyVideoCapture:
                 self._register_disconnect_callback()
                 if config_file_path:
                     path = Path(config_file_path)
-                    self._open_config(path, self._read_config(path))
+                    self._open_config(path, self._read_config(path, device))
                 else:
                     devices = ic4.DeviceEnum.devices()
                     if device is not None:
@@ -315,12 +316,51 @@ class MyVideoCapture:
                 temporary_path.unlink(missing_ok=True)
 
     @staticmethod
-    def _read_config(path: Path) -> Optional[Tuple[bytearray, Tuple[bool, bool]]]:
+    def _capture_state(devices: Any, serial: Optional[str]) -> bytearray:
+        """IC Capture 4 のカメラ設定を IC4 のデバイス状態に変換する。"""
+        if not isinstance(devices, list) or not devices:
+            raise ValueError("devices にカメラ設定が必要です。")
+        if len(devices) > 1 and serial is None:
+            raise ValueError("複数台の設定では device にシリアル番号を指定してください。")
+        # 一意名で照合し、device 指定時はシリアル番号でさらに絞り込む。
+        connected = ic4.DeviceEnum.devices()
+        matches = []
+        for entry in devices:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+                raise ValueError("カメラの name が必要です。")
+            for item in connected:
+                if item.unique_name == entry["name"] and (serial is None or item.serial == serial):
+                    matches.append((item, entry.get("state")))
+        if len(matches) != 1:
+            target = serial if serial is not None else devices[0]["name"]
+            raise ValueError(f"設定と接続中のカメラを一意に照合できません。{target}")
+        device, properties = matches[0]
+        if not isinstance(properties, dict):
+            raise ValueError("カメラの state が必要です。")
+        state = {
+            "device": {"unique_name": device.unique_name, "model_name": device.model_name, "serial": device.serial},
+            "driver_properties": {},
+            "properties": properties,
+        }
+        return bytearray(json.dumps(state), "utf-8")
+
+    @staticmethod
+    def _read_config(path: Path, serial: Optional[str] = None) -> _Config:
         """撮影を止める前に設定ファイルの形式と向きを確認する。"""
         try:
             config = json.loads(path.read_bytes())
             if not isinstance(config, dict):
                 raise ValueError("設定には JSON オブジェクトが必要です。")
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError) as error:
+            raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
+        capture = "devices" in config and "device" not in config and "ic4_state" not in config
+        if serial is not None and not capture:
+            raise ValueError("device を併用できるのは IC Capture 4 の設定だけです。")
+        try:
+            if capture:
+                return MyVideoCapture._capture_state(config["devices"], serial), None
             if "ic4_state" not in config:
                 return None
             state = bytearray(base64.b64decode(config["ic4_state"], validate=True))
@@ -332,13 +372,11 @@ class MyVideoCapture:
                 flips = config.get("flip", [])
                 if not isinstance(flips, list) or len(flips) != 2 or not all(type(v) is bool for v in flips):
                     raise ValueError("回転角または 2 軸の反転設定が必要です。")
-        except FileNotFoundError:
-            raise
-        except (OSError, ValueError, TypeError) as error:
+        except (ValueError, TypeError) as error:
             raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
         return state, (flips[0], flips[1])
 
-    def _open_config(self, path: Path, config: Optional[Tuple[bytearray, Tuple[bool, bool]]]) -> None:
+    def _open_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。"""
         if config is None:
             self._grabber.device_open_from_state_file(str(path))
@@ -346,25 +384,34 @@ class MyVideoCapture:
             return
         state, flips = config
         self._grabber.device_open_from_state(state)
+        if flips is None:
+            # IC Capture 4 の ReverseX/Y はデバイス状態に含まれるため上書きしない。
+            self._software_flip_axes = ()
+            return
         self._software_flip_axes = ()
         self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
 
-    def load_properties(self, config_file_path: _Path) -> None:
+    def load_properties(self, config_file_path: _Path, *, device: Optional[str] = None) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
         Args:
             config_file_path: 読み込む設定ファイルのパス。
+            device: IC Capture 4 の設定から選択するカメラのシリアル番号。
 
         Raises:
+            TypeError: device が文字列でも None でもない場合。
+            ValueError: IC Capture 4 以外の設定とシリアル番号を同時に指定した場合。
             FileNotFoundError: 設定ファイルが見つからなかった場合。
             RuntimeError: カメラの設定画面が開いている場合。
             ic4.IC4Exception: カメラの設定復元やストリーム開始に失敗した場合。
         """
+        if device is not None and not isinstance(device, str):
+            raise TypeError("device にはシリアル番号を文字列で指定してください。")
         config_path = Path(config_file_path)
 
         with self._lock:
             self._check_dialog_closed()
-            config = self._read_config(config_path)
+            config = self._read_config(config_path, device)
             self._register_disconnect_callback()
             previous_state = self._grabber.device_save_state() if self._grabber.is_device_valid else None
             previous_axes = self._software_flip_axes

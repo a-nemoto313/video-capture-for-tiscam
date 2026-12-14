@@ -62,9 +62,32 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.devices.return_value = []
         with self.assertRaises(ConnectionError):
             MyVideoCapture(device="missing")
-        with self.assertRaises(ValueError):
-            MyVideoCapture("camera.json", device="001")
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            for config in ({"device": {}}, {"ic4_state": "", "rotation": 0}):
+                path.write_text(json.dumps(config), encoding="utf8")
+                with self.assertRaises(ValueError):
+                    MyVideoCapture(path, device="001")
         self.grabber.device_open.assert_not_called()
+
+    def test_numeric_device_is_rejected_before_camera_selection(self):
+        with self.assertRaisesRegex(TypeError, "device.*文字列"):
+            MyVideoCapture(device=42620074)
+        with self.assertRaisesRegex(TypeError, "device.*文字列"):
+            MyVideoCapture("camera.json", device=42620074)
+        self.devices.assert_not_called()
+        with MyVideoCapture() as camera:
+            with self.assertRaisesRegex(TypeError, "device.*文字列"):
+                camera.load_properties("camera.json", device=42620074)
+            self.grabber.stream_stop.assert_not_called()
+
+    def test_load_properties_rejects_serial_with_sdk_config(self):
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            path.write_text('{"device": {}}', encoding="utf8")
+            with self.assertRaises(ValueError):
+                camera.load_properties(path, device="001")
+            self.grabber.stream_stop.assert_not_called()
 
     def test_available_property_names(self):
         self.properties.all = [
@@ -158,6 +181,72 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.assertEqual(camera._software_flip_axes, (0,))
             camera.load_properties(config)
             self.assertEqual(camera._software_flip_axes, ())
+
+    def test_capture_config_uses_matching_device_and_only_camera_properties(self):
+        self.device.serial = "001"
+        self.device.model_name = "Model A"
+        self.devices.return_value = [SimpleNamespace(unique_name="camera-b"), self.device]
+        state = {"ExposureAuto": "Off", "ExposureTime": 5000, "Gain": 6.0, "ReverseX": True}
+        entry = {"name": "camera-a", "state": state, "filter": [{"name": "Invert"}]}
+        source = json.dumps({"devices": [entry], "settings": {}})
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text(source, encoding="utf8")
+            with MyVideoCapture(path) as camera:
+                camera._software_flip_axes = (0,)
+                camera.load_properties(path)
+                self.assertEqual(camera._software_flip_axes, ())
+            self.assertEqual(path.read_text(encoding="utf8"), source)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+        calls = self.grabber.device_open_from_state.call_args_list
+        self.assertEqual(len(calls), 2)
+        for args, _ in calls:
+            self.assertEqual(json.loads(args[0]), {
+                "device": {"unique_name": "camera-a", "serial": "001", "model_name": "Model A"},
+                "driver_properties": {},
+                "properties": state,
+            })
+        self.grabber.device_open_from_state_file.assert_not_called()
+        self.properties.set_value.assert_not_called()
+
+    def test_capture_serial_selects_matching_state_at_both_entry_points(self):
+        self.device.serial = "001"
+        self.device.model_name = "A"
+        second = SimpleNamespace(unique_name="camera-b", serial="002", model_name="B")
+        self.devices.return_value = [second, self.device]
+        entries = [{"name": "camera-a", "state": {"Gain": 1}}, {"name": "camera-b", "state": {"Gain": 2}}]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text(json.dumps({"devices": entries}), encoding="utf8")
+            with MyVideoCapture(path, device="002") as camera:
+                self.devices.return_value = [self.device]
+                camera.load_properties(path, device="001")
+        states = [json.loads(args[0]) for args, _ in self.grabber.device_open_from_state.call_args_list]
+        self.assertEqual([(s["device"]["serial"], s["properties"]["Gain"]) for s in states],
+                         [("002", 2), ("001", 1)])
+
+    def test_capture_serial_must_match_exactly_one_entry(self):
+        self.device.serial = "001"
+        entry = {"name": "camera-a", "state": {}}
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            for entries, serial in (([entry], "01"), ([entry, entry], "001"), ([entry, entry], None)):
+                path.write_text(json.dumps({"devices": entries}), encoding="utf8")
+                with self.assertRaises(ic4.IC4Exception):
+                    camera.load_properties(path, device=serial)
+            self.grabber.stream_stop.assert_not_called()
+            self.grabber.device_close.assert_not_called()
+
+    def test_invalid_capture_config_keeps_stream_running(self):
+        entry = {"name": "camera-a", "state": {}}
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            for devices in ([], [entry, entry], [{"name": "camera-a"}], [{"name": "missing", "state": {}}]):
+                path.write_text(json.dumps({"devices": devices}), encoding="utf8")
+                with self.subTest(devices=devices), self.assertRaises(ic4.IC4Exception):
+                    camera.load_properties(path)
+            self.grabber.stream_stop.assert_not_called()
+            self.grabber.device_close.assert_not_called()
 
     def test_config_errors_at_both_entry_points(self):
         camera = MyVideoCapture()
