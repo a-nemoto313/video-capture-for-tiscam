@@ -14,6 +14,7 @@ import imagingcontrol4 as ic4
 import numpy as np
 
 from my_video_capture import IC4Exception, MyVideoCapture, list_devices
+from my_video_capture.my_video_capture import _TriggerListener
 
 
 class MyVideoCaptureTest(unittest.TestCase):
@@ -81,6 +82,94 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.assertEqual(trigger_sink.call_count, 2)
             cap.software_trigger()
             self.properties.execute_command.assert_called_once_with("TriggerSoftware")
+
+    @patch("my_video_capture.my_video_capture._TriggerSink")
+    def test_restore_trigger_source_from_capture_config(self, trigger_sink):
+        self.device.serial = "001"
+        self.device.model_name = "A"
+        values = {"TriggerMode": "On", "TriggerSource": "Software"}
+        self.properties.get_value_str.side_effect = values.__getitem__
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text(json.dumps({"devices": [{"name": "camera-a", "state": values}]}))
+            with MyVideoCapture(path) as camera:
+                camera.software_trigger()
+                self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+                values["TriggerSource"] = "Line0"
+                path.write_text(json.dumps({"devices": [{"name": "camera-a", "state": values}]}))
+                camera.load_properties(path)
+                self.grabber.stream_setup.assert_called_with(self.original_sink)
+                with self.assertRaises(RuntimeError):
+                    camera.software_trigger()
+        self.properties.execute_command.assert_called_once_with("TriggerSoftware")
+
+    @patch("my_video_capture.my_video_capture._TriggerSink")
+    def test_reload_trigger_without_source(self, trigger_sink):
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            path.write_text(json.dumps({"ic4_state": "YQ==", "rotation": 0}))
+            self.properties.get_value_str.side_effect = [
+                "On", IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"),
+            ]
+            camera.load_properties(path)
+            self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+            camera.software_trigger()
+            self.properties.execute_command.assert_called_once_with("TriggerSoftware")
+
+    def test_trigger_listener_keeps_stop_notification_on_previous_stream(self):
+        listener = _TriggerListener()
+        sink = Mock(spec=ic4.QueueSink, is_cancel_requested=False)
+        image_type = Mock(spec=ic4.ImageType)
+        listener.sink_connected(sink, image_type, 2)
+        previous = listener.frames
+        listener.sink_disconnected(sink)
+        listener.sink_connected(sink, image_type, 2)
+        frame = Mock()
+        sink.try_pop_output_buffer.side_effect = [frame, None]
+        listener.frames_queued(sink)
+        self.assertIs(listener.frames.get_nowait(), frame)
+        self.assertIsNone(previous.get_nowait())
+
+    def test_trigger_listener_drains_sdk_queue_and_releases_unread_buffers(self):
+        listener = _TriggerListener()
+        sink = Mock(spec=ic4.QueueSink, is_cancel_requested=False)
+        first, second = Mock(), Mock()
+        sink.try_pop_output_buffer.side_effect = [first, second, None]
+        listener.frames_queued(sink)
+        self.assertEqual(sink.try_pop_output_buffer.call_count, 3)
+        self.assertIs(listener.frames.get_nowait(), first)
+        listener.sink_disconnected(sink)
+        first.release.assert_not_called()
+        second.release.assert_called_once()
+        self.assertIsNone(listener.frames.get_nowait())
+
+    @patch("my_video_capture.my_video_capture._TriggerSink")
+    def test_detect_trigger_without_config(self, trigger_sink):
+        self.device.serial = "001"
+        self.properties.get_value_str.side_effect = {"TriggerMode": "On", "TriggerSource": "Software"}.__getitem__
+        for device in (None, "001"):
+            with self.subTest(device=device), MyVideoCapture(device=device) as camera:
+                self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+                camera.software_trigger()
+        self.assertEqual(self.properties.execute_command.call_count, 2)
+
+    @patch("my_video_capture.my_video_capture._TriggerSink")
+    def test_dialog_restarts_only_when_trigger_sink_changes(self, trigger_sink):
+        values = {"TriggerMode": "Off", "TriggerSource": "Software"}
+        self.properties.get_value_str.side_effect = values.__getitem__
+        with patch.object(ic4, "Dialogs", create=True), patch.object(ic4, "PropertyDialogFlags", create=True):
+            with MyVideoCapture() as camera:
+                values["TriggerMode"] = "On"
+                camera.show_property_dialog()
+                self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+                camera.software_trigger()
+                camera.show_property_dialog()
+                self.grabber.stream_stop.assert_called_once()
+                values["TriggerMode"] = "Off"
+                camera.show_property_dialog()
+                self.grabber.stream_setup.assert_called_with(self.new_sink)
+                with self.assertRaises(RuntimeError):
+                    camera.software_trigger()
 
     def test_select_device_from_list(self):
         self.device.serial = "001"
@@ -544,6 +633,7 @@ class MyVideoCaptureTest(unittest.TestCase):
 
     def test_gain_and_exposure_can_be_changed_independently(self):
         camera = MyVideoCapture()
+        self.properties.get_value_str.reset_mock()
         camera.set_gain(6.0)
 
         self.assertEqual(self.gain.value, 6.0)

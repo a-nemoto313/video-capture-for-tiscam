@@ -6,6 +6,7 @@ from math import ceil
 from operator import index
 from os import PathLike
 from pathlib import Path
+from queue import Empty, Queue
 from tempfile import NamedTemporaryFile
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
@@ -67,17 +68,31 @@ def _validate_rotation(rotation: int) -> None:
 
 class _TriggerListener(ic4.QueueSinkListener):
     def __init__(self) -> None:
-        self.ready = Event()
+        self.frames: Queue[Optional[ic4.ImageBuffer]] = Queue()
 
     def sink_connected(self, sink: ic4.QueueSink, image_type: ic4.ImageType, min_buffers_required: int) -> bool:
+        # 同じシンクの再開時も、停止通知は旧ストリームの読み出し側に残す。
+        self.frames = Queue()
         sink.alloc_and_queue_buffers(min_buffers_required + 1)
         return True
 
     def frames_queued(self, sink: ic4.QueueSink) -> None:
-        self.ready.set()
+        # SDK の出力キューに画像を残すと、read まで通知が繰り返される。
+        while not sink.is_cancel_requested:
+            buffer = sink.try_pop_output_buffer()
+            if buffer is None:
+                break
+            self.frames.put(buffer)
 
     def sink_disconnected(self, sink: ic4.QueueSink) -> None:
-        self.ready.set()
+        while True:
+            try:
+                buffer = self.frames.get_nowait()
+            except Empty:
+                break
+            if buffer is not None:
+                buffer.release()
+        self.frames.put(None)
 
 
 class _TriggerSink(ic4.QueueSink):
@@ -89,19 +104,13 @@ class _TriggerSink(ic4.QueueSink):
 
     def snap_single(self, timeout_ms: int) -> ic4.ImageBuffer:
         """受信済みの画像を優先し、空なら期限まで到着を待つ。"""
-        deadline = monotonic() + timeout_ms / 1000
-        ready = self._listener.ready
-        while True:
-            # キュー確認と待機の間に届く通知を消さないよう先にクリアする。
-            ready.clear()
-            buffer = self.try_pop_output_buffer()
-            if buffer is not None:
-                return buffer
-            if not self.is_attached:
-                raise ic4.IC4Exception(ic4.ErrorCode.SinkNotConnected, "撮影が停止しました。")
-            remaining = deadline - monotonic()
-            if remaining <= 0 or not ready.wait(remaining):
-                raise ic4.IC4Exception(ic4.ErrorCode.Timeout, "画像の到着を待機中にタイムアウトしました。")
+        try:
+            buffer = self._listener.frames.get(timeout=timeout_ms / 1000)
+        except Empty:
+            raise ic4.IC4Exception(ic4.ErrorCode.Timeout, "画像の到着を待機中にタイムアウトしました。") from None
+        if buffer is None:
+            raise ic4.IC4Exception(ic4.ErrorCode.SinkNotConnected, "撮影が停止しました。")
+        return buffer
 
 
 _Sink = Union[ic4.SnapSink, _TriggerSink]
@@ -184,7 +193,7 @@ class MyVideoCapture:
                     if not devices:
                         raise ConnectionError("IC4 対応カメラが見つかりません。")
                     self._grabber.device_open(devices[0])
-                self._start_stream()
+                self._start_after_open()
                 self._remember_camera_state()
             except BaseException:
                 self._release_resources()
@@ -434,6 +443,30 @@ class MyVideoCapture:
         self._software_flip_axes = ()
         self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
 
+    def _start_after_open(self) -> None:
+        """カメラを開いた直後の設定に合わせて受信方式を選ぶ。"""
+        self._software_trigger = self._detect_software_trigger()
+        self._start_stream()
+
+    def _detect_software_trigger(self) -> bool:
+        """現在のカメラ設定からソフトウェアトリガーの使用可否を判定する。"""
+        props = self._grabber.device_property_map
+        try:
+            if props.get_value_str(ic4.PropId.TRIGGER_MODE) != "On":
+                return False
+            try:
+                return props.get_value_str(ic4.PropId.TRIGGER_SOURCE) == "Software"
+            except ic4.IC4Exception as error:
+                if error.code not in _missing_feature_codes:
+                    raise
+            # 入力を選択できない機種では外部入力とソフトウェア発行を区別できない。
+            props.find_command(ic4.PropId.TRIGGER_SOFTWARE)
+            return True
+        except ic4.IC4Exception as error:
+            if error.code in _missing_feature_codes:
+                return False
+            raise
+
     def load_properties(self, config_file_path: _Path, *, device: Optional[str] = None) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
@@ -463,8 +496,7 @@ class MyVideoCapture:
             self._close_device()
             try:
                 self._open_config(config_path, config)
-                self._software_trigger = False
-                self._start_stream()
+                self._start_after_open()
                 self._remember_camera_state()
             except (FileNotFoundError, ic4.IC4Exception) as load_error:
                 self._close_device()
@@ -473,7 +505,7 @@ class MyVideoCapture:
                 if previous_state is not None:
                     try:
                         self._grabber.device_open_from_state(previous_state)
-                        self._start_stream()
+                        self._start_after_open()
                     except ic4.IC4Exception as restore_error:
                         self._close_device()
                         # 設定変更による切断では、SDK の切断通知が届かないことがある。
@@ -832,6 +864,13 @@ class MyVideoCapture:
                         self._close_device()
                     elif dialog_closed and self.is_connected:
                         try:
+                            enabled = self._detect_software_trigger()
+                            if enabled != self._software_trigger:
+                                if self._grabber.is_streaming:
+                                    self._grabber.stream_stop()
+                                self._sink = None
+                                self._software_trigger = enabled
+                                self._start_stream()
                             self._remember_camera_state()
                         except ic4.IC4Exception:
                             if self.is_connected:
@@ -1112,7 +1151,7 @@ class MyVideoCapture:
             self._grabber.device_open_from_state(state)
             if self._grabber.device_info.unique_name != device_name:
                 return False
-            self._start_stream()
+            self._start_after_open()
             return True
         finally:
             if self._sink is None:
