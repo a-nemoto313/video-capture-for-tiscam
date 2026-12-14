@@ -1,39 +1,143 @@
 # video-capture-for-tiscam
-The Imaging Source社製USBカメラ用のVideoCapture。  
-参考:  https://github.com/TheImagingSource/IC-Imaging-Control-Samples/tree/master/Python/tisgrabber
 
-# 必要条件
-opencv-python
+The Imaging Source 製 USB カメラから IC Imaging Control 4 で画像を取得する Python ライブラリです。
 
-# インストール方法
+## インストール
+
+Windows では、使用するカメラに対応した GenTL Producer をインストールしてください。旧型カメラで Legacy Devices 用の Producer を使う場合は、対応する DirectShow ドライバーも必要です。[対応機種とドライバー](https://www.theimagingsource.com/en-us/product/software/)
+
+このリポジトリの作業ディレクトリで実行します。OpenCV は次のプレビュー例で使います。
+
+```powershell
+python -m pip install . opencv-python
 ```
-pip install git+https://github.com/a-nemoto313/video-capture-for-tiscam.git 
-```
 
-# クイックスタート
+## クイックスタート
+
+通常は、使用するカメラの設定ファイルを指定して起動します。次の例は、保存済みの `camera.json` に記録されたカメラを開き、撮影設定と画像の向きを復元します。
+
 ```python
 import cv2
 
-from my_video_capture.my_video_capture import MyVideoCapture
+from my_video_capture import MyVideoCapture
 
-cap = MyVideoCapture(config_file_path="camera_config.xml")
-
-while True:
-    _, frame = cap.read()
-
-    cv2.imshow("cam", frame)
-    if cv2.waitKey(1) & 0xFF == 27:
-        break
-
-cap.release()
-cv2.destroyAllWindows()
+cap = MyVideoCapture(config_file_path="camera.json")
+try:
+    cv2.namedWindow("cam")
+    while True:
+        ok, frame = cap.read(timeout_ms=1000)
+        if ok:
+            cv2.imshow("cam", frame)
+        elif not cap.is_connected:
+            print("カメラに接続できません。")
+            break
+        if cv2.waitKey(1) & 0xFF == 27:
+            break
+finally:
+    cap.release()
+    cv2.destroyAllWindows()
 ```
 
-# LICENSE
-Copyright (C) 2022, サイトー株式会社, all rights reserved.
+カメラを開いた直後や再接続直後は、最初のフレームが届くまでに 1 秒以上かかることがあります。上の例では、接続中にタイムアウトしても次のループで取得を続けます。初回のタイムアウトだけでフレーム停止と判断しないでください。
 
-# INCLUDED
-https://github.com/TheImagingSource/IC-Imaging-Control-Samples/tree/master/Python/tisgrabber/samples  
-tisgrabber.py  
-tisgrabber_x64.dll  
-TIS_UDSHL11_x64.dll  
+設定ファイルとシリアル番号を両方省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
+
+`cap.available_output_formats()` は、接続したカメラの現在の入力形式と IC4 の変換能力から、NumPy 配列で取得できる出力形式名を返します。撮影中に一覧を確認できます。たとえば一覧に `"Mono16"` があれば、`cap.set_output_format("Mono16")` で、以降の `read()` は2次元の `uint16` 配列を返します。`"Mono8"` は2次元の `uint8`、`"BGR8"` は既定の3チャンネルに戻します。形式を変更すると撮影を再開します。モノクロ入力から BGR8 へ直接変換できず、Mono8 が利用できる場合は、Mono8 の輝度値を B・G・R に複製します。出力形式はインスタンス単位の設定です。
+
+初めて設定ファイルを作るときは、`list_devices()` で対象のシリアル番号を確認し、その個体の設定を保存できます。
+
+```python
+from my_video_capture import MyVideoCapture, list_devices
+
+print(list_devices())  # 例: [{"model_name": "DFK ...", "serial": "01234567"}]
+with MyVideoCapture(device="01234567") as cap:
+    cap.show_property_dialog()
+    cap.save_properties("camera.json")
+```
+
+指定した個体を特定できなければ `ConnectionError` になります。設定ファイルには対象個体が記録されるため、`config_file_path` と `device` の同時指定は `ValueError` になります。SDK の例外は `from my_video_capture import IC4Exception` で捕捉できます。
+
+OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるように、上の例のように `timeout_ms` を指定してください。`auto_reconnect=True` で既定の `read()` を使うと、切断中も復帰まで無期限に待機します。
+
+`read()` が失敗したときに `cap.is_connected` が `False` なら、切断などでカメラにアクセスできない状態です。カメラの接続状態は撮影停止中も確認できます。
+
+## フレーム停止からの復帰
+
+カメラが接続中のまま画像が届かなくなった場合は、`cap.restart_stream()` で現在の出力形式を維持して撮影を停止・再開できます。外部トリガー撮影では再起動後もトリガーが必要です。
+
+次の例は、最初のフレームを取得済みで、通常は 1 秒以内に次の画像が届く連続撮影を想定しています。再開後の最初のフレームは最大 3 秒待ちます。外部トリガーでは、トリガー発行後にフレームを期待する時間に合わせて判定してください。
+
+```python
+ok, frame = cap.read(timeout_ms=1000)
+if not ok and cap.is_connected:
+    cap.restart_stream()
+    ok, frame = cap.read(timeout_ms=3000)
+```
+
+再開に失敗すると例外が呼び出し元に返ります。`auto_reconnect=True` では、新しいストリームを開始できなかった場合に同じカメラへの再接続も開始します。
+
+## 切断通知
+
+`MyVideoCapture(on_disconnect=...)` に引数なしの関数を渡すと、`read()` を呼んでいない間も IC4 の切断イベントを受け取れます。関数は別のスレッドで呼ばれます。
+
+```python
+from threading import Event
+
+from my_video_capture import MyVideoCapture
+
+disconnected = Event()
+cap = MyVideoCapture(on_disconnect=disconnected.set)
+try:
+    disconnected.wait()
+    print("カメラが切断されました。")
+finally:
+    cap.release()
+```
+
+## 自動再接続
+
+`MyVideoCapture(auto_reconnect=True, on_reconnect=...)` を使うと、切断後に同じカメラで撮影を再開した時点で、引数なしの関数を別スレッドで呼び出せます。
+
+切断中に `cap.read(timeout_ms=1000)` を呼ぶと、再接続とフレーム取得を合わせて最大 1000 ms 待ちます。時間内に撮影が再開し、フレームが届けば画像を返します。時間切れの場合は `(False, None)` を返します。`timeout_ms=-1` は無期限、`timeout_ms=0` は待機なしです。
+
+再接続時は、起動時や公開メソッドで設定を変更したときに保存した最新の状態を復元します。設定画面での変更も、画面を閉じたときに保存します。
+
+```python
+from my_video_capture import MyVideoCapture
+
+with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を再開しました。")) as cap:
+    ok, frame = cap.read(timeout_ms=3000)
+```
+
+コンテキストの終了時や `cap.release()` を呼んだときに、カメラと再接続の待機を解放します。
+
+## カメラ設定
+
+- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
+- `cap.set_exposure_ms(5.0)` で撮影を続けたまま自動露光を解除し、手動露光を 5 ms に設定します。
+- `cap.set_exposure_ms(5.0, restart_stream=True)` は撮影を停止して露光を変更し、新しいストリームで再開します。続く `cap.read(timeout_ms=1000)` は再開後のフレームを待ちます。外部トリガーを使う場合はフレームの取得にトリガーが必要です。
+- DirectShow の `Exposure_Auto` と `Exposure` を使う機種も、`set_exposure_ms()` の引数はミリ秒です。
+- `cap.set_gain(6.0)` で撮影を続けたまま自動ゲインを解除し、手動ゲインを設定します。値の単位はカメラが公開する `Gain` プロパティに従います。dB の機種では `6.0` は 6 dB です。`cap.set_gain(6.0, restart_stream=True)` で撮影を一時停止してから変更できます。露光とゲインはそれぞれ必要なときに変更できます。
+- `Gain` が整数型の機種では整数値を指定します。
+- `cap.set_flip(horizontal=True, vertical=True)` で撮影を一時停止し、左右・上下の反転を設定して再開します。180 度回して設置する場合は両方を有効にします。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。片軸の反転も設定ファイルに保存できます。
+- `cap.set_rotation(180)` は左右・上下を反転し、`cap.set_rotation(0)` は両方を解除します。
+- プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `RuntimeError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
+- `cap.get_exposure_ms()` と `cap.get_gain()` は、`value`、`minimum`、`maximum`、`increment`、`type`（`"float"` または `"int"`）、`auto` を持つ辞書を返します。露光の数値はすべて ms です。固定刻みがなければ `increment` は `None` です。`auto` はカメラの列挙名（例 `"Off"`）、旧型では真偽値、未対応なら `None` です。
+- ホワイトバランス、ガンマ、フレームレート、トリガーなどは `cap.get_property_info(name)` で確認できます。上記の数値情報に加え、列挙型の利用可能な `choices` と、現在書き込めないことを示す `read_only` を返します。該当しない値や範囲は `None` です。単位とプロパティ名はカメラに従います。
+
+`cap.set_property(name, value)` は撮影中に書き込み可能なプロパティを設定します。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。名前、単位、範囲、列挙型の選択肢はカメラに従います。ミリ秒での露光指定や自動モードの解除には、引き続き `set_exposure_ms()` と `set_gain()` を使えます。
+
+画像の向きは `set_rotation(0)` または `set_rotation(180)` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
+
+`get_property_info()` の `type` は露光・ゲインの取得 API と同様に数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `ic4.IC4Exception` が発生する場合があります。
+
+### 設定ファイル
+
+`cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。
+
+`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `ic4.IC4Exception` になります。
+
+IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。
+
+## LICENSE
+Copyright (C) 2022, サイトー株式会社, all rights reserved.
