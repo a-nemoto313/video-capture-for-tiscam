@@ -47,6 +47,41 @@ class MyVideoCaptureTest(unittest.TestCase):
             patch.object(ic4, "SnapSink", side_effect=[self.original_sink, self.new_sink])
         )
 
+    @patch("my_video_capture.my_video_capture._TriggerSink")
+    def test_software_trigger_and_return_to_continuous_capture(self, trigger_sink):
+        with MyVideoCapture() as cap:
+            with self.assertRaises(RuntimeError):
+                cap.software_trigger()
+            cap.set_software_trigger(True)
+            self.properties.set_value.assert_has_calls([
+                call("TriggerSource", "Software"), call("TriggerMode", "On"),
+            ])
+            cap.software_trigger()
+            self.properties.execute_command.assert_called_once_with("TriggerSoftware")
+            snap = trigger_sink.return_value.snap_single
+            snap.assert_not_called()
+            frame = np.zeros((2, 3, 3), dtype=np.uint8)
+            snap.return_value.numpy_copy.return_value = frame
+            self.assertIs(cap.read(500)[1], frame)
+            snap.return_value.release.assert_called_once()
+            cap.set_software_trigger(False)
+            self.properties.set_value.assert_called_with("TriggerMode", "Off")
+            self.grabber.stream_setup.assert_called_with(self.new_sink)
+            with self.assertRaises(RuntimeError):
+                cap.software_trigger()
+
+    @patch("my_video_capture.my_video_capture._TriggerSink")
+    def test_trigger_without_source_survives_stream_restart(self, trigger_sink):
+        with MyVideoCapture() as cap:
+            self.properties.set_value.side_effect = [
+                IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"), None,
+            ]
+            cap.set_software_trigger(True)
+            cap.restart_stream()
+            self.assertEqual(trigger_sink.call_count, 2)
+            cap.software_trigger()
+            self.properties.execute_command.assert_called_once_with("TriggerSoftware")
+
     def test_select_device_from_list(self):
         self.device.serial = "001"
         self.device.model_name = "Model A"
