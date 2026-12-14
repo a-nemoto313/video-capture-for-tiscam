@@ -63,6 +63,34 @@ OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるよう
 
 `read()` が失敗したときに `cap.is_connected` が `False` なら、切断などでカメラにアクセスできない状態です。カメラの接続状態は撮影停止中も確認できます。
 
+## 複数カメラのソフトウェアトリガー撮影
+
+各カメラを一度だけトリガー待ちに設定し、全台に発行してから画像を読み出します。先に届いた画像はカメラごとのキューに保持されます。
+
+設定ファイルなしの起動時や再接続時も、カメラのトリガー設定を自動判定します。`show_property_dialog()` の設定画面を閉じると再判定し、受信方式が変わった場合だけ撮影を再開します。このとき未取得の画像は破棄されます。
+
+```python
+from my_video_capture import MyVideoCapture
+
+with MyVideoCapture(device="42620074") as left, MyVideoCapture(device="20520264") as right:
+    cameras = (left, right)
+    for cap in cameras:
+        cap.set_software_trigger(True)
+    for cap in cameras:
+        cap.software_trigger()
+    results = [cap.read(timeout_ms=3000) for cap in cameras]
+    if all(ok for ok, _ in results):
+        left_frame, right_frame = (frame for _, frame in results)
+    for cap in cameras:
+        cap.set_software_trigger(False)
+```
+
+単体でも同じ手順です。`set_software_trigger()` は撮影を停止・再開します。連続撮影に戻すときは、受信キューも切り替えるため、`set_property("TriggerMode", "Off")` を使わずに `set_software_trigger(False)` を呼んでください。
+
+ソフトウェアトリガー待ちで保存した設定をコンストラクターや `load_properties()` で読み込むと、トリガー待ちが復元されます。`set_software_trigger(True)` は省略できます。画像はトリガーが届くまで取得できないので、先に `software_trigger()` を呼んでください。`TriggerSource` がない機種では、`TriggerMode` が On で `TriggerSoftware` があれば、外部入力と区別できないため同じ受信キューを使います。
+
+発行は順番に行うため、露光開始時刻にはずれがあります。厳密な同期には共通の外部トリガーを使ってください。タイムアウトは各 `read()` ごとに適用されます。次の発行前に全台の画像を回収してください。タイムアウト後に遅れて届く画像との混同を防ぐには、全台の `restart_stream()` でキューを作り直してから再試行します。
+
 ## フレーム停止からの復帰
 
 カメラが接続中のまま画像が届かなくなった場合は、`cap.restart_stream()` で現在の出力形式を維持して撮影を停止・再開できます。外部トリガー撮影では再起動後もトリガーが必要です。

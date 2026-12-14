@@ -6,6 +6,7 @@ from math import ceil
 from operator import index
 from os import PathLike
 from pathlib import Path
+from queue import Empty, Queue
 from tempfile import NamedTemporaryFile
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
@@ -65,6 +66,56 @@ def _validate_rotation(rotation: int) -> None:
         raise ValueError("rotation には 0 または 180 を指定してください。")
 
 
+class _TriggerListener(ic4.QueueSinkListener):
+    def __init__(self) -> None:
+        self.frames: Queue[Optional[ic4.ImageBuffer]] = Queue()
+
+    def sink_connected(self, sink: ic4.QueueSink, image_type: ic4.ImageType, min_buffers_required: int) -> bool:
+        # 同じシンクの再開時も、停止通知は旧ストリームの読み出し側に残す。
+        self.frames = Queue()
+        sink.alloc_and_queue_buffers(min_buffers_required + 1)
+        return True
+
+    def frames_queued(self, sink: ic4.QueueSink) -> None:
+        # SDK の出力キューに画像を残すと、read まで通知が繰り返される。
+        while not sink.is_cancel_requested:
+            buffer = sink.try_pop_output_buffer()
+            if buffer is None:
+                break
+            self.frames.put(buffer)
+
+    def sink_disconnected(self, sink: ic4.QueueSink) -> None:
+        while True:
+            try:
+                buffer = self.frames.get_nowait()
+            except Empty:
+                break
+            if buffer is not None:
+                buffer.release()
+        self.frames.put(None)
+
+
+class _TriggerSink(ic4.QueueSink):
+    """他のカメラを読み出している間に届いた画像も保持する。"""
+
+    def __init__(self, pixel_format: ic4.PixelFormat) -> None:
+        self._listener = _TriggerListener()
+        super().__init__(self._listener, accepted_pixel_formats=[pixel_format])
+
+    def snap_single(self, timeout_ms: int) -> ic4.ImageBuffer:
+        """受信済みの画像を優先し、空なら期限まで到着を待つ。"""
+        try:
+            buffer = self._listener.frames.get(timeout=timeout_ms / 1000)
+        except Empty:
+            raise ic4.IC4Exception(ic4.ErrorCode.Timeout, "画像の到着を待機中にタイムアウトしました。") from None
+        if buffer is None:
+            raise ic4.IC4Exception(ic4.ErrorCode.SinkNotConnected, "撮影が停止しました。")
+        return buffer
+
+
+_Sink = Union[ic4.SnapSink, _TriggerSink]
+
+
 class MyVideoCapture:
     """IC Imaging Control 4 を使ってカメラ 1 台から画像を取得する。
 
@@ -110,7 +161,8 @@ class MyVideoCapture:
         self._lock = Lock()
         self._grabber = ic4.Grabber()
         self._stream_changed = Condition()
-        self._sink: Optional[ic4.SnapSink] = None
+        self._sink: Optional[_Sink] = None
+        self._software_trigger = False
         self._software_flip_axes: Tuple[int, ...] = ()
         self._output_format = ic4.PixelFormat.BGR8
         self._expand_mono8_to_bgr8 = False
@@ -141,7 +193,7 @@ class MyVideoCapture:
                     if not devices:
                         raise ConnectionError("IC4 対応カメラが見つかりません。")
                     self._grabber.device_open(devices[0])
-                self._start_stream()
+                self._start_after_open()
                 self._remember_camera_state()
             except BaseException:
                 self._release_resources()
@@ -206,7 +258,7 @@ class MyVideoCapture:
             sink = None
         return False, None
 
-    def _read_frame(self, sink: Optional[ic4.SnapSink], timeout_ms: int) -> _ReadResult:
+    def _read_frame(self, sink: Optional[_Sink], timeout_ms: int) -> _ReadResult:
         """指定されたストリームから次のフレームを取得する。"""
         if sink is None:
             return False, None
@@ -391,6 +443,30 @@ class MyVideoCapture:
         self._software_flip_axes = ()
         self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
 
+    def _start_after_open(self) -> None:
+        """カメラを開いた直後の設定に合わせて受信方式を選ぶ。"""
+        self._software_trigger = self._detect_software_trigger()
+        self._start_stream()
+
+    def _detect_software_trigger(self) -> bool:
+        """現在のカメラ設定からソフトウェアトリガーの使用可否を判定する。"""
+        props = self._grabber.device_property_map
+        try:
+            if props.get_value_str(ic4.PropId.TRIGGER_MODE) != "On":
+                return False
+            try:
+                return props.get_value_str(ic4.PropId.TRIGGER_SOURCE) == "Software"
+            except ic4.IC4Exception as error:
+                if error.code not in _missing_feature_codes:
+                    raise
+            # 入力を選択できない機種では外部入力とソフトウェア発行を区別できない。
+            props.find_command(ic4.PropId.TRIGGER_SOFTWARE)
+            return True
+        except ic4.IC4Exception as error:
+            if error.code in _missing_feature_codes:
+                return False
+            raise
+
     def load_properties(self, config_file_path: _Path, *, device: Optional[str] = None) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
@@ -415,19 +491,21 @@ class MyVideoCapture:
             self._register_disconnect_callback()
             previous_state = self._grabber.device_save_state() if self._grabber.is_device_valid else None
             previous_axes = self._software_flip_axes
+            previous_trigger = self._software_trigger
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
             self._close_device()
             try:
                 self._open_config(config_path, config)
-                self._start_stream()
+                self._start_after_open()
                 self._remember_camera_state()
             except (FileNotFoundError, ic4.IC4Exception) as load_error:
                 self._close_device()
                 self._software_flip_axes = previous_axes
+                self._software_trigger = previous_trigger
                 if previous_state is not None:
                     try:
                         self._grabber.device_open_from_state(previous_state)
-                        self._start_stream()
+                        self._start_after_open()
                     except ic4.IC4Exception as restore_error:
                         self._close_device()
                         # 設定変更による切断では、SDK の切断通知が届かないことがある。
@@ -435,6 +513,43 @@ class MyVideoCapture:
                             self._reconnect_event.set()
                         raise load_error from restore_error
                 raise
+
+    def set_software_trigger(self, enabled: bool) -> None:
+        """撮影を再開し、ソフトウェアトリガー撮影と連続撮影を切り替える。
+
+        Args:
+            enabled: True でトリガー待ち、False で連続撮影。
+        """
+        if not isinstance(enabled, bool):
+            raise TypeError("enabled には bool を指定してください。")
+        with self._camera_setting_change("トリガー", restart_stream=True):
+            props = self._grabber.device_property_map
+            if enabled:
+                props.find_command(ic4.PropId.TRIGGER_SOFTWARE)
+                # TriggerSource を持たず、TriggerMode だけで発行できる機種もある。
+                try:
+                    props.set_value(ic4.PropId.TRIGGER_SOURCE, "Software")
+                except ic4.IC4Exception as error:
+                    if error.code not in _missing_feature_codes:
+                        raise
+            props.set_value(ic4.PropId.TRIGGER_MODE, "On" if enabled else "Off")
+            self._software_trigger = enabled
+
+    def software_trigger(self) -> None:
+        """画像の到着を待たずに、接続中のカメラにトリガーを発行する。
+
+        Raises:
+            RuntimeError: トリガーが無効、または設定画面が開いている場合。
+            ConnectionError: 撮影中のカメラに接続できない場合。
+            ic4.IC4Exception: コマンドの実行に失敗した場合。
+        """
+        with self._lock:
+            self._check_dialog_closed()
+            if not self._software_trigger:
+                raise RuntimeError("先に set_software_trigger(True) を呼び出してください。")
+            if self._sink is None or not self.is_connected:
+                raise ConnectionError("カメラが撮影中ではありません。")
+            self._grabber.device_property_map.execute_command(ic4.PropId.TRIGGER_SOFTWARE)
 
     def set_exposure_ms(self, exposure_ms: float, *, restart_stream: bool = False) -> None:
         """手動露光に切り替える。
@@ -749,6 +864,13 @@ class MyVideoCapture:
                         self._close_device()
                     elif dialog_closed and self.is_connected:
                         try:
+                            enabled = self._detect_software_trigger()
+                            if enabled != self._software_trigger:
+                                if self._grabber.is_streaming:
+                                    self._grabber.stream_stop()
+                                self._sink = None
+                                self._software_trigger = enabled
+                                self._start_stream()
                             self._remember_camera_state()
                         except ic4.IC4Exception:
                             if self.is_connected:
@@ -799,7 +921,7 @@ class MyVideoCapture:
         if self._dialog_open:
             raise RuntimeError("カメラの設定画面を閉じてから操作してください。")
 
-    def _wait_for_stream(self, reconnect_event: Event, deadline: Optional[float]) -> Optional[ic4.SnapSink]:
+    def _wait_for_stream(self, reconnect_event: Event, deadline: Optional[float]) -> Optional[_Sink]:
         """自動再接続でストリームが準備されるまで待つ。
 
         Args:
@@ -927,10 +1049,16 @@ class MyVideoCapture:
                 return properties.find_integer(property_id), scale
             raise
 
+    def _create_sink(self, pixel_format: ic4.PixelFormat) -> _Sink:
+        """トリガー発行後に read を開始しても画像を受け取れるようにする。"""
+        if self._software_trigger:
+            return _TriggerSink(pixel_format)
+        return ic4.SnapSink(accepted_pixel_formats=[pixel_format])
+
     def _start_stream(self, requested: Optional[ic4.PixelFormat] = None) -> None:
         """指定形式で撮影を開始し、必要に応じてモノクロ入力を Mono8 経由で BGR 化する。"""
         output_format = self._output_format if requested is None else requested
-        sink = ic4.SnapSink(accepted_pixel_formats=[output_format])
+        sink = self._create_sink(output_format)
         expand_mono8_to_bgr8 = False
         try:
             self._grabber.stream_setup(sink)
@@ -940,7 +1068,7 @@ class MyVideoCapture:
             source = self._source_format()
             if source is None or not source.name.startswith("Mono") or "Mono8" not in self._available_output_formats(source):
                 raise
-            sink = ic4.SnapSink(accepted_pixel_formats=[ic4.PixelFormat.Mono8])
+            sink = self._create_sink(ic4.PixelFormat.Mono8)
             self._grabber.stream_setup(sink)
             expand_mono8_to_bgr8 = True
         with self._stream_changed:
@@ -1023,7 +1151,7 @@ class MyVideoCapture:
             self._grabber.device_open_from_state(state)
             if self._grabber.device_info.unique_name != device_name:
                 return False
-            self._start_stream()
+            self._start_after_open()
             return True
         finally:
             if self._sink is None:
