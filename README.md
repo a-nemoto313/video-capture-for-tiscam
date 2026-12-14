@@ -38,6 +38,8 @@ finally:
     cv2.destroyAllWindows()
 ```
 
+カメラを開いた直後や再接続直後は、最初のフレームが届くまでに 1 秒以上かかることがあります。上の例では、接続中にタイムアウトしても次のループで取得を続けます。初回のタイムアウトだけでフレーム停止と判断しないでください。
+
 設定ファイルとシリアル番号を両方省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
 
 `cap.available_output_formats()` は、接続したカメラの現在の入力形式と IC4 の変換能力から、NumPy 配列で取得できる出力形式名を返します。撮影中に一覧を確認できます。たとえば一覧に `"Mono16"` があれば、`cap.set_output_format("Mono16")` で、以降の `read()` は2次元の `uint16` 配列を返します。`"Mono8"` は2次元の `uint8`、`"BGR8"` は既定の3チャンネルに戻します。形式を変更すると撮影を再開します。モノクロ入力から BGR8 へ直接変換できず、Mono8 が利用できる場合は、Mono8 の輝度値を B・G・R に複製します。出力形式はインスタンス単位の設定です。
@@ -59,20 +61,22 @@ OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるよう
 
 `read()` が失敗したときに `cap.is_connected` が `False` なら、切断などでカメラにアクセスできない状態です。カメラの接続状態は撮影停止中も確認できます。
 
-## 切断通知
+## フレーム停止からの復帰
 
-カメラが接続中のまま画像が届かなくなった場合は、`cap.restart_stream()` で現在の出力形式を維持して撮影を停止・再開できます。続く `cap.read(timeout_ms=1000)` で画像が戻ったか確認してください。外部トリガー撮影では再起動後もトリガーが必要です。
+カメラが接続中のまま画像が届かなくなった場合は、`cap.restart_stream()` で現在の出力形式を維持して撮影を停止・再開できます。外部トリガー撮影では再起動後もトリガーが必要です。
 
-連続撮影で通常は 1 秒以内に画像が届く場合の例です。外部トリガーでは、トリガー発行後にフレームを期待する時間に合わせて判定してください。
+次の例は、最初のフレームを取得済みで、通常は 1 秒以内に次の画像が届く連続撮影を想定しています。再開後の最初のフレームは最大 3 秒待ちます。外部トリガーでは、トリガー発行後にフレームを期待する時間に合わせて判定してください。
 
 ```python
 ok, frame = cap.read(timeout_ms=1000)
 if not ok and cap.is_connected:
     cap.restart_stream()
-    ok, frame = cap.read(timeout_ms=1000)
+    ok, frame = cap.read(timeout_ms=3000)
 ```
 
 再開に失敗すると例外が呼び出し元に返ります。`auto_reconnect=True` では、新しいストリームを開始できなかった場合に同じカメラへの再接続も開始します。
+
+## 切断通知
 
 `MyVideoCapture(on_disconnect=...)` に引数なしの関数を渡すと、`read()` を呼んでいない間も IC4 の切断イベントを受け取れます。関数は別のスレッドで呼ばれます。
 
@@ -102,7 +106,7 @@ finally:
 from my_video_capture import MyVideoCapture
 
 with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を再開しました。")) as cap:
-    ok, frame = cap.read(timeout_ms=1000)
+    ok, frame = cap.read(timeout_ms=3000)
 ```
 
 コンテキストの終了時や `cap.release()` を呼んだときに、カメラと再接続の待機を解放します。

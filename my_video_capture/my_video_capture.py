@@ -71,21 +71,6 @@ class MyVideoCapture:
         is_connected (bool): IC4 がカメラにアクセスできる場合は True。
         width (int): 取得画像の幅（ピクセル）。取得停止時は 0。
         height (int): 取得画像の高さ（ピクセル）。取得停止時は 0。
-        _lock: カメラ操作を排他制御するロック。
-        _grabber: カメラの接続とストリームを管理する IC4 の Grabber。
-        _stream_changed: 画像取得を待つスレッドにストリームの変化を通知する条件変数。
-        _sink: 画像を取得する IC4 の SnapSink。未設定時は None。
-        _software_flip_axes: ソフトウェアで画像を反転する軸。反転しない場合は空のタプル。
-        _output_format: read() が返す画像のピクセル形式。
-        _expand_mono8_to_bgr8: Mono8 の画像を BGR8 に変換して返す場合は True。
-        _on_disconnect: 切断時に呼び出すコールバック。
-        _on_reconnect: 自動再接続で画像取得を再開したときに呼び出すコールバック。
-        _device_lost_token: IC4 の切断通知の登録を解除するためのトークン。
-        _auto_reconnect: 自動再接続が有効な場合は True。
-        _reconnect_event: 再接続スレッドに再接続を要求するイベント。
-        _reconnect_state: 再接続先のカメラの一意名と復元用のデバイス状態の組。
-        _dialog_open: カメラの設定画面を開いている間は True。
-        _close_after_dialog: 設定画面を閉じた後にカメラを解放する場合は True。
     """
 
     def __init__(
@@ -133,6 +118,7 @@ class MyVideoCapture:
         self._device_lost_token: Optional[ic4.Grabber.DeviceLostNotificationToken] = None
         self._auto_reconnect = auto_reconnect
         self._reconnect_event: Optional[Event] = None
+        # 同じ個体に設定を復元するため、一意名とデバイス状態を組で保持する。
         self._reconnect_state: Optional[Tuple[str, bytearray]] = None
         self._dialog_open = False
         self._close_after_dialog = False
