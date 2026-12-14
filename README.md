@@ -55,7 +55,9 @@ with MyVideoCapture(device="01234567") as cap:
     cap.save_properties("camera.json")
 ```
 
-指定した個体を特定できなければ `ConnectionError` になります。設定ファイルには対象個体が記録されるため、`config_file_path` と `device` の同時指定は `ValueError` になります。SDK の例外は `from my_video_capture import IC4Exception` で捕捉できます。
+`device` にはシリアル番号を文字列で指定してください。数値を渡すと `TypeError` になります。IC Capture 4 形式を除き、`config_file_path` と `device` の同時指定は `ValueError` になります。
+
+未接続などで対象のカメラを一意に特定できない場合、設定ファイルなしでの起動時は `ConnectionError`、IC Capture 4 形式の読み込み時は `IC4Exception`（`InvalidParamVal`）になります。`IC4Exception` は `from my_video_capture import IC4Exception` でインポートできます。
 
 OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるように、上の例のように `timeout_ms` を指定してください。`auto_reconnect=True` で既定の `read()` を使うと、切断中も復帰まで無期限に待機します。
 
@@ -136,6 +138,22 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 `cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。
 
 `MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `ic4.IC4Exception` になります。
+
+IC Capture 4 の設定 JSON に複数台が登録されている場合は、`device` に対象のシリアル番号を文字列で指定します。登録が 1 台なら省略できます。
+
+```python
+from my_video_capture import MyVideoCapture
+
+config = "camera2.json"
+with MyVideoCapture(config_file_path=config, device="42620074") as cap1, \
+     MyVideoCapture(config_file_path=config, device="20520264") as cap2:
+    ok1, frame1 = cap1.read(timeout_ms=6000)
+    ok2, frame2 = cap2.read(timeout_ms=6000)
+```
+
+再読み込み時も `cap1.load_properties(config, device="42620074")` のように指定します。接続中のカメラの一意名と `devices` 内の `name` を照合し、該当する設定が 1 件のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。設定ファイルと `device` を併用できるのは IC Capture 4 形式だけです。
+
+読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_properties()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
 
 IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。
 
