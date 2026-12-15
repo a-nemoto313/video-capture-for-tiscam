@@ -6,11 +6,25 @@ The Imaging Source 製 USB カメラから IC Imaging Control 4 で画像を取�
 
 Windows では、使用するカメラに対応した GenTL Producer をインストールしてください。旧型カメラで Legacy Devices 用の Producer を使う場合は、対応する DirectShow ドライバーも必要です。[対応機種とドライバー](https://www.theimagingsource.com/en-us/product/software/)
 
-このリポジトリの作業ディレクトリで実行します。OpenCV は次のプレビュー例で使います。
+```powershell
+uv pip install git+https://github.com/a-nemoto313/video-capture-for-tiscam.git
+```
+
+### 依存Pythonライブラリ
+
+- `imagingcontrol4 >= 1.6.0.3579, < 2`
+- `numpy`
+- `opencv-python`（クイックスタートの映像表示に必要）
+
+### 旧版（IC Imaging Control 3.4）
+
+旧版を使う場合は、タグ `v1.2.0` を指定し、旧版で必要な NumPy も一緒にインストールします。
 
 ```powershell
-python -m pip install . opencv-python
+uv pip install numpy git+https://github.com/a-nemoto313/video-capture-for-tiscam.git@v1.2.0
 ```
+
+使い方は[旧版の README](https://github.com/a-nemoto313/video-capture-for-tiscam/blob/v1.2.0/README.md)を参照してください。
 
 ## クイックスタート
 
