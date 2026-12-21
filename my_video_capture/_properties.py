@@ -7,10 +7,21 @@ import imagingcontrol4 as ic4
 # 分離前のロガー名を維持し、利用側のログ設定を引き続き適用する。
 _logger = logging.getLogger("my_video_capture.my_video_capture")
 _missing_feature_codes = (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented)
-_AutoOptions = Tuple[Tuple[str, Union[str, bool]], ...]
-
-_exposure_auto: _AutoOptions = ((ic4.PropId.EXPOSURE_AUTO, "Off"), ("Exposure_Auto", False))
-_gain_auto: _AutoOptions = ((ic4.PropId.GAIN_AUTO, "Off"), ("Gain_Auto", False))
+_AutoValue = Union[str, bool]
+# 共有される自動調整もあるため、名前の部分一致で解除対象を推測しない。
+_auto_names = {
+    ic4.PropId.EXPOSURE_TIME: (ic4.PropId.EXPOSURE_AUTO, "Exposure_Auto"),
+    ic4.PropId.GAIN: (ic4.PropId.GAIN_AUTO, "Gain_Auto"),
+    ic4.PropId.EXPOSURE_AUTO_UPPER_LIMIT: (ic4.PropId.EXPOSURE_AUTO_UPPER_LIMIT_AUTO,),
+    ic4.PropId.BALANCE_RATIO: (ic4.PropId.BALANCE_WHITE_AUTO,),
+    ic4.PropId.BALANCE_WHITE_TEMPERATURE: (ic4.PropId.BALANCE_WHITE_AUTO,),
+    ic4.PropId.FOCUS: (ic4.PropId.FOCUS_AUTO,),
+    ic4.PropId.IRIS: (ic4.PropId.IRIS_AUTO,),
+    ic4.PropId.OFFSET_X: (ic4.PropId.OFFSET_AUTO_CENTER,),
+    ic4.PropId.OFFSET_Y: (ic4.PropId.OFFSET_AUTO_CENTER,),
+    ic4.PropId.TONE_MAPPING_INTENSITY: ("ToneMappingAuto",),
+    ic4.PropId.TONE_MAPPING_GLOBAL_BRIGHTNESS: ("ToneMappingAuto",),
+}
 
 
 def detect_software_trigger(props: ic4.PropertyMap) -> bool:
@@ -47,18 +58,25 @@ def set_software_trigger(props: ic4.PropertyMap, enabled: bool) -> None:
 
 def get_property_info(properties: ic4.PropertyMap, name: str) -> Dict[str, Any]:
     """プロパティの現在値と設定条件を返す。"""
-    prop = properties.find(name)
-    kind = prop.type.name.lower()
+    prop: ic4.Property
+    if name in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
+        prop, native_scale = _find_manual_property(properties, name)
+    else:
+        prop, native_scale = properties.find(name), 1
     info: Dict[str, Any] = {
-        "type": kind, "read_only": prop.is_readonly or prop.is_locked,
+        "read_only": prop.is_readonly or prop.is_locked,
         "minimum": None, "maximum": None, "increment": None, "choices": None,
     }
     if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
-        info.update(_numeric_info(prop, 1))
+        info.update(_numeric_info(prop, native_scale))
     else:
+        info["type"] = prop.type.name.lower()
         info["value"] = getattr(prop, "value", None)
         if isinstance(prop, ic4.PropEnumeration):
             info["choices"] = tuple(entry.name for entry in prop.entries if entry.is_available)
+    if name in _auto_names:
+        auto = _find_auto_property(properties, name)
+        info["auto"] = auto.value if auto is not None else None
     return info
 
 
@@ -72,111 +90,97 @@ def _numeric_info(prop: Union[ic4.PropFloat, ic4.PropInteger], scale: float) -> 
     if scale != 1:
         for key in ("value", "minimum", "maximum", "increment"):
             if info[key] is not None:
-                info[key] /= scale
+                info[key] *= scale
     return info
 
 
-def get_manual_info(
-    properties: ic4.PropertyMap, name: str, options: _AutoOptions, scale: float
-) -> Dict[str, Any]:
-    """手動設定と同じプロパティから現在値と自動調整状態を取得する。"""
-    prop, scale = _find_manual_property(properties, name, scale)
-    info = _numeric_info(prop, scale)
-    info["auto"] = None
-    for candidate, off in options:
+def _find_auto_property(
+    properties: ic4.PropertyMap, name: str
+) -> Optional[Union[ic4.PropEnumeration, ic4.PropBoolean]]:
+    """指定項目の自動調整を返す。状態を持たないコマンドは対象外とする。"""
+    for candidate in _auto_names.get(name, ()):
         try:
-            read = properties.get_value_bool if isinstance(off, bool) else properties.get_value_str
-            info["auto"] = read(candidate)
-            break
+            prop = properties.find(candidate)
         except ic4.IC4Exception as error:
             if error.code not in _missing_feature_codes:
                 raise
-    return info
+            continue
+        if isinstance(prop, (ic4.PropEnumeration, ic4.PropBoolean)) and prop.is_available:
+            return prop
+    return None
 
 
-def _apply_manual_value(
-    properties: ic4.PropertyMap,
-    property_id: str,
-    auto_options: _AutoOptions,
-    value: float,
-    *,
-    label: str,
-    unit: str,
-    scale: float,
+def set_property(
+    properties: ic4.PropertyMap, name: str, value: Union[int, float, bool, str]
 ) -> None:
     """対象の自動調整を解除し、設定に失敗した場合はその自動調整の状態を戻す。"""
-    previous_auto: Optional[Tuple[str, Union[str, bool]]] = None
-    # DirectShow の自動調整は、GenICam の列挙型に対して bool で公開される。
-    for candidate_id, candidate_off in auto_options:
-        try:
-            auto_mode: Union[str, bool]
-            if isinstance(candidate_off, bool):
-                auto_mode = properties.get_value_bool(candidate_id)
-            else:
-                auto_mode = properties.get_value_str(candidate_id)
-        except ic4.IC4Exception as error:
-            if error.code not in _missing_feature_codes:
-                raise
-        else:
-            if auto_mode != candidate_off:
-                properties.set_value(candidate_id, candidate_off)
-                previous_auto = (candidate_id, auto_mode)
-            break
+    auto = _find_auto_property(properties, name)
+    previous_auto: Optional[_AutoValue] = None
+    if auto is not None:
+        current = auto.value
+        off: _AutoValue = False if isinstance(auto, ic4.PropBoolean) else "Off"
+        if current != off:
+            properties.set_value(auto.name, off)
+            previous_auto = current
 
     try:
-        prop, scale = _find_manual_property(properties, property_id, scale)
+        if name not in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
+            properties.set_value(name, value)
+            return
+        prop, native_scale = _find_manual_property(properties, name)
+        label = "露光時間" if name == ic4.PropId.EXPOSURE_TIME else "ゲイン"
         minimum, maximum = prop.minimum, prop.maximum
-        native_value = float(value) * scale
+        native_value = float(value) / native_scale
         if not minimum <= native_value <= maximum:
-            bounds = f"{minimum / scale:g}～{maximum / scale:g} {unit}".rstrip()
-            raise ValueError(f"{label}は {bounds} で指定してください。")
+            bounds = f"{minimum * native_scale:g}～{maximum * native_scale:g}"
+            unit = " µs" if name == ic4.PropId.EXPOSURE_TIME else ""
+            raise ValueError(f"{label}は {bounds}{unit} で指定してください。")
         if isinstance(prop, ic4.PropInteger):
             integer_value = int(native_value)
             if integer_value != native_value:
                 raise ValueError(f"{label}は整数で指定してください。")
             native_value = integer_value
         prop.value = native_value
-    except (ValueError, TypeError, ic4.IC4Exception):
-        if previous_auto is not None:
-            properties.set_value(*previous_auto)
+    except (ValueError, TypeError, OverflowError, ic4.IC4Exception):
+        if auto is not None and previous_auto is not None:
+            properties.set_value(auto.name, previous_auto)
         raise
 
 
 def _find_manual_property(
-    properties: ic4.PropertyMap, property_id: str, scale: float
+    properties: ic4.PropertyMap, property_id: str
 ) -> Tuple[Union[ic4.PropFloat, ic4.PropInteger], float]:
-    """カメラが公開する手動調整のプロパティと単位変換係数を返す。"""
+    """手動調整のプロパティと、カメラの値を設定時の単位に換算する倍率を返す。"""
     try:
-        return properties.find_float(property_id), scale
+        return properties.find_float(property_id), 1
     except ic4.IC4Exception as error:
         if property_id == ic4.PropId.EXPOSURE_TIME and error.code in _missing_feature_codes:
-            # DirectShow の Exposure は秒単位。
-            return properties.find_float("Exposure"), 0.001
+            # DirectShow の Exposure は秒、ExposureTime はマイクロ秒。
+            return properties.find_float("Exposure"), 1_000_000
         if property_id == ic4.PropId.GAIN and error.code == ic4.ErrorCode.GenICamTypeMismatch:
-            return properties.find_integer(property_id), scale
+            return properties.find_integer(property_id), 1
         raise
 
 
-def set_exposure_ms(properties: ic4.PropertyMap, value: float) -> None:
-    """露光時間をミリ秒から機種に応じた単位に変換して設定する。"""
-    _apply_manual_value(
-        properties, ic4.PropId.EXPOSURE_TIME, _exposure_auto, value, label="露光時間", unit="ms", scale=1000
-    )
-
-
-def set_gain(properties: ic4.PropertyMap, value: float) -> None:
-    """機種に応じた数値型でゲインを設定する。"""
-    _apply_manual_value(properties, ic4.PropId.GAIN, _gain_auto, value, label="ゲイン", unit="", scale=1)
-
-
-def get_exposure_ms(properties: ic4.PropertyMap) -> Dict[str, Any]:
-    """露光時間の値と範囲をミリ秒で返す。"""
-    return get_manual_info(properties, ic4.PropId.EXPOSURE_TIME, _exposure_auto, 1000)
-
-
-def get_gain(properties: ic4.PropertyMap) -> Dict[str, Any]:
-    """ゲインの値と範囲を返す。"""
-    return get_manual_info(properties, ic4.PropId.GAIN, _gain_auto, 1)
+def get_offsets_for_state(properties: ic4.PropertyMap) -> Dict[str, Union[str, bool, int]]:
+    """中央配置の設定と、手動配置時に復元できる撮影範囲の位置を返す。"""
+    auto = _find_auto_property(properties, ic4.PropId.OFFSET_X)
+    if auto is None:
+        return {}
+    mode = auto.value
+    offsets: Dict[str, Union[str, bool, int]] = {ic4.PropId.OFFSET_AUTO_CENTER: mode}
+    # 自動配置中の座標は解像度に依存し、手動では書き込めない。
+    if mode == "Off" or mode is False:
+        for name in (ic4.PropId.OFFSET_X, ic4.PropId.OFFSET_Y):
+            try:
+                prop = properties.find(name)
+            except ic4.IC4Exception as error:
+                if error.code not in _missing_feature_codes:
+                    raise
+                continue
+            if isinstance(prop, ic4.PropInteger) and prop.is_available and not prop.is_readonly:
+                offsets[name] = prop.value
+    return offsets
 
 
 def get_flip(properties: ic4.PropertyMap, axes: Tuple[int, ...]) -> Tuple[bool, bool]:

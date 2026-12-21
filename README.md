@@ -154,27 +154,57 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 
 ## カメラ設定
 
+`cap.set_property(name, value)` でカメラの設定を変更し、`cap.get_property_info(name)` で現在値と設定条件を確認できます。
+
+```python
+cap.set_property("ExposureTime", 5000)  # 5000 µs（5 ms）
+cap.set_property("Gain", 6.0)
+
+exposure = cap.get_property_info("ExposureTime")
+gain = cap.get_property_info("Gain")
+print(exposure["value"], exposure["auto"])
+print(gain["value"], gain["auto"])
+```
+
+- `ExposureTime` は設定・取得ともに **マイクロ秒（µs）** です。現在値、最小値、最大値、刻み幅はすべて同じ単位です。DirectShow の `Exposure` が秒単位の機種でも、`ExposureTime` を指定すると自動で換算します。
+- `set_exposure_ms()`、`get_exposure_ms()`、`set_gain()`、`get_gain()` は廃止しました。以前の露光設定値は 1000 倍して指定してください。取得した露光時間を ms で使う場合は `exposure["value"] / 1000` で換算できます。
+- `Gain` の単位はカメラに従います。dB の機種では `6.0` は 6 dB です。整数型の機種では整数値を指定します。
+- 既定では撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
+- その他のプロパティはカメラが公開する名前、単位、範囲、列挙型の選択肢に従います。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。
 - `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
-- `cap.set_exposure_ms(5.0)` で撮影を続けたまま自動露光を解除し、手動露光を 5 ms に設定します。
-- `cap.set_exposure_ms(5.0, restart_stream=True)` は撮影を停止して露光を変更し、新しいストリームで再開します。続く `cap.read(timeout_ms=1000)` は再開後のフレームを待ちます。外部トリガーを使う場合はフレームの取得にトリガーが必要です。
-- DirectShow の `Exposure_Auto` と `Exposure` を使う機種も、`set_exposure_ms()` の引数はミリ秒です。
-- `cap.set_gain(6.0)` で撮影を続けたまま自動ゲインを解除し、手動ゲインを設定します。値の単位はカメラが公開する `Gain` プロパティに従います。dB の機種では `6.0` は 6 dB です。`cap.set_gain(6.0, restart_stream=True)` で撮影を一時停止してから変更できます。露光とゲインはそれぞれ必要なときに変更できます。
-- `Gain` が整数型の機種では整数値を指定します。
 - `cap.set_flip(horizontal=True, vertical=True)` で撮影を一時停止し、左右・上下の反転を設定して再開します。180 度回して設置する場合は両方を有効にします。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。片軸の反転も設定ファイルに保存できます。
 - `cap.set_rotation(180)` は左右・上下を反転し、`cap.set_rotation(0)` は両方を解除します。
 - プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `RuntimeError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
-- `cap.get_exposure_ms()` と `cap.get_gain()` は、`value`、`minimum`、`maximum`、`increment`、`type`（`"float"` または `"int"`）、`auto` を持つ辞書を返します。露光の数値はすべて ms です。固定刻みがなければ `increment` は `None` です。`auto` はカメラの列挙名（例 `"Off"`）、旧型では真偽値、未対応なら `None` です。
-- ホワイトバランス、ガンマ、フレームレート、トリガーなどは `cap.get_property_info(name)` で確認できます。上記の数値情報に加え、列挙型の利用可能な `choices` と、現在書き込めないことを示す `read_only` を返します。該当しない値や範囲は `None` です。単位とプロパティ名はカメラに従います。
-
-`cap.set_property(name, value)` は撮影中に書き込み可能なプロパティを設定します。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。名前、単位、範囲、列挙型の選択肢はカメラに従います。ミリ秒での露光指定や自動モードの解除には、引き続き `set_exposure_ms()` と `set_gain()` を使えます。
+- `cap.get_property_info(name)` は、現在値 `value`、型 `type`、範囲 `minimum`・`maximum`、刻み幅 `increment`、列挙型の選択肢 `choices`、現在書き込めないことを示す `read_only` を持つ辞書を返します。該当しない値や範囲は `None` です。
 
 画像の向きは `set_rotation(0)` または `set_rotation(180)` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
 
-`get_property_info()` の `type` は露光・ゲインの取得 API と同様に数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `ic4.IC4Exception` が発生する場合があります。
+`get_property_info()` の `type` は数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `ic4.IC4Exception` が発生する場合があります。
+
+### 自動調整
+
+`set_property()` は指定した項目に対応する自動調整がオンのときだけ、先にそれを解除します。設定ファイルの読み込みなどですでにオフなら、手動値だけを書き込みます。手動値の設定に失敗した場合は、解除した自動調整を元の状態に戻します。
+
+| 指定する項目 | 対応する自動調整 |
+| --- | --- |
+| `ExposureTime` | `ExposureAuto`（旧型は `Exposure_Auto`） |
+| `Gain` | `GainAuto`（旧型は `Gain_Auto`） |
+| `ExposureAutoUpperLimit` | `ExposureAutoUpperLimitAuto` |
+| `BalanceRatio`、`BalanceWhiteTemperature` | `BalanceWhiteAuto` |
+| `Focus` | `FocusAuto` |
+| `Iris` | `IrisAuto` |
+| `OffsetX`、`OffsetY` | `OffsetAutoCenter` |
+| `ToneMappingIntensity`、`ToneMappingGlobalBrightness` | `ToneMappingAuto` |
+
+上表の項目では、`get_property_info()` の `auto` に列挙名（`"Off"`、`"Continuous"` など）または真偽値が入ります。自動調整が未対応、利用不可、または状態を持たないコマンドの場合は `None` です。表にない項目の辞書には `auto` は含まれません。
+
+たとえば露光時間を変更しても自動ゲインは維持されます。`OffsetX` と `OffsetY` のように自動調整を共有する場合は、片方を設定すると両方の自動調整が解除されます。自動調整を再び有効にするには、`cap.set_property("ExposureAuto", "Continuous")` のように自動調整の項目を直接指定します。
 
 ### 設定ファイル
 
 `cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。
+
+対応機種では `OffsetAutoCenter` も保存します。`On` なら復元時の解像度に合わせて撮影範囲を中央に配置し、`Off` なら手動で設定した `OffsetX` と `OffsetY` を復元します。これらの項目を含まない既存の JSON から保存時の位置は復元できないため、必要な位置に設定してから保存し直してください。
 
 `MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `ic4.IC4Exception` になります。
 `from my_video_capture import IC4Exception` で例外クラスをインポートし、`except IC4Exception:` で捕捉できます。
