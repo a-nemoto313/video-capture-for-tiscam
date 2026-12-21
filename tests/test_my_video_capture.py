@@ -14,7 +14,7 @@ import imagingcontrol4 as ic4
 import numpy as np
 
 from my_video_capture import IC4Exception, MyVideoCapture, list_devices
-from my_video_capture.my_video_capture import _TriggerListener
+from my_video_capture._stream import _TriggerListener
 
 
 class MyVideoCaptureTest(unittest.TestCase):
@@ -48,7 +48,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             patch.object(ic4, "SnapSink", side_effect=[self.original_sink, self.new_sink])
         )
 
-    @patch("my_video_capture.my_video_capture._TriggerSink")
+    @patch("my_video_capture._stream._TriggerSink")
     def test_software_trigger_and_return_to_continuous_capture(self, trigger_sink):
         with MyVideoCapture() as cap:
             with self.assertRaises(RuntimeError):
@@ -71,7 +71,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 cap.software_trigger()
 
-    @patch("my_video_capture.my_video_capture._TriggerSink")
+    @patch("my_video_capture._stream._TriggerSink")
     def test_trigger_without_source_survives_stream_restart(self, trigger_sink):
         with MyVideoCapture() as cap:
             self.properties.set_value.side_effect = [
@@ -83,7 +83,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             cap.software_trigger()
             self.properties.execute_command.assert_called_once_with("TriggerSoftware")
 
-    @patch("my_video_capture.my_video_capture._TriggerSink")
+    @patch("my_video_capture._stream._TriggerSink")
     def test_restore_trigger_source_from_capture_config(self, trigger_sink):
         self.device.serial = "001"
         self.device.model_name = "A"
@@ -103,7 +103,7 @@ class MyVideoCaptureTest(unittest.TestCase):
                     camera.software_trigger()
         self.properties.execute_command.assert_called_once_with("TriggerSoftware")
 
-    @patch("my_video_capture.my_video_capture._TriggerSink")
+    @patch("my_video_capture._stream._TriggerSink")
     def test_reload_trigger_without_source(self, trigger_sink):
         with TemporaryDirectory() as folder, MyVideoCapture() as camera:
             path = Path(folder) / "camera.json"
@@ -143,7 +143,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         second.release.assert_called_once()
         self.assertIsNone(listener.frames.get_nowait())
 
-    @patch("my_video_capture.my_video_capture._TriggerSink")
+    @patch("my_video_capture._stream._TriggerSink")
     def test_detect_trigger_without_config(self, trigger_sink):
         self.device.serial = "001"
         self.properties.get_value_str.side_effect = {"TriggerMode": "On", "TriggerSource": "Software"}.__getitem__
@@ -153,7 +153,7 @@ class MyVideoCaptureTest(unittest.TestCase):
                 camera.software_trigger()
         self.assertEqual(self.properties.execute_command.call_count, 2)
 
-    @patch("my_video_capture.my_video_capture._TriggerSink")
+    @patch("my_video_capture._stream._TriggerSink")
     def test_dialog_restarts_only_when_trigger_sink_changes(self, trigger_sink):
         values = {"TriggerMode": "Off", "TriggerSource": "Software"}
         self.properties.get_value_str.side_effect = values.__getitem__
