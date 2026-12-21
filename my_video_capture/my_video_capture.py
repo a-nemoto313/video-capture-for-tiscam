@@ -31,17 +31,6 @@ def _init_library() -> None:
             ic4.Library.init()
 
 
-def list_devices() -> List[Dict[str, str]]:
-    """設定ファイルを作成する際に、接続中のカメラを列挙する。
-
-    Returns:
-        カメラごとの型番（model_name）とシリアル番号（serial）を持つ辞書のリスト。
-        カメラを検出できなければ空のリスト。
-    """
-    _init_library()
-    return [{"model_name": item.model_name, "serial": item.serial} for item in ic4.DeviceEnum.devices()]
-
-
 class MyVideoCapture:
     """IC Imaging Control 4 を使ってカメラ 1 台から画像を取得する。
 
@@ -55,7 +44,6 @@ class MyVideoCapture:
         self,
         config_file_path: _Path = "",
         *,
-        device: Optional[str] = None,
         on_disconnect: Optional[_Callback] = None,
         auto_reconnect: bool = False,
         on_reconnect: Optional[_Callback] = None,
@@ -64,14 +52,12 @@ class MyVideoCapture:
 
         Args:
             config_file_path: ライブラリ設定、IC4 デバイス状態、または IC Capture 4 の設定 JSON。
-            device: 開くカメラのシリアル番号。IC Capture 4 の複数台設定では必須。
             on_disconnect: カメラが切断されたときに別スレッドで呼ぶ引数なしの関数。省略時は通知しない。
             auto_reconnect: True の場合は同じカメラが戻ったときに最新の設定を復元し、画像取得を再開する。
             on_reconnect: 自動再接続で画像取得を再開したときに別スレッドで呼ぶ引数なしの関数。
 
         Raises:
-            ValueError: IC Capture 4 以外の設定とシリアル番号を同時に指定した場合。
-            TypeError: device が文字列でも None でもない場合や、通知用の引数が呼び出せない場合。
+            TypeError: 通知用の引数が呼び出せない場合。
             FileNotFoundError: 指定した設定ファイルが存在しない場合。
             ConnectionError: 設定を指定せずに起動し、IC4 対応デバイスが見つからなかった場合。
             ic4.IC4Exception: デバイスを開けなかった場合や画像取得を開始できなかった場合。
@@ -80,8 +66,6 @@ class MyVideoCapture:
             if callback is not None and not callable(callback):
                 raise TypeError(f"{name} には引数なしの関数を指定してください。")
 
-        if device is not None and not isinstance(device, str):
-            raise TypeError("device にはシリアル番号を文字列で指定してください。")
         _init_library()
 
         self._lock = Lock()
@@ -107,15 +91,9 @@ class MyVideoCapture:
                 self._register_disconnect_callback()
                 if config_file_path:
                     path = Path(config_file_path)
-                    self._open_config(path, _config.read_config(path, device))
+                    self._open_config(path, _config.read_config(path))
                 else:
                     devices = ic4.DeviceEnum.devices()
-                    if device is not None:
-                        devices = [item for item in devices if item.serial == device]
-                        if not devices:
-                            raise ConnectionError(f"シリアル番号 {device!r} のカメラが見つかりません。")
-                        if len(devices) > 1:
-                            raise ConnectionError(f"シリアル番号 {device!r} のカメラを一意に特定できません。")
                     if not devices:
                         raise ConnectionError("IC4 対応カメラが見つかりません。")
                     self._grabber.device_open(devices[0])
@@ -280,27 +258,22 @@ class MyVideoCapture:
         self._software_trigger = _properties.detect_software_trigger(self._grabber.device_property_map)
         self._start_stream()
 
-    def load_properties(self, config_file_path: _Path, *, device: Optional[str] = None) -> None:
+    def load_properties(self, config_file_path: _Path) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
         Args:
             config_file_path: 読み込む設定ファイルのパス。
-            device: IC Capture 4 の設定から選択するカメラのシリアル番号。
 
         Raises:
-            TypeError: device が文字列でも None でもない場合。
-            ValueError: IC Capture 4 以外の設定とシリアル番号を同時に指定した場合。
             FileNotFoundError: 設定ファイルが見つからなかった場合。
             RuntimeError: カメラの設定画面が開いている場合。
             ic4.IC4Exception: カメラの設定復元やストリーム開始に失敗した場合。
         """
-        if device is not None and not isinstance(device, str):
-            raise TypeError("device にはシリアル番号を文字列で指定してください。")
         config_path = Path(config_file_path)
 
         with self._lock:
             self._check_dialog_closed()
-            config = _config.read_config(config_path, device)
+            config = _config.read_config(config_path)
             self._register_disconnect_callback()
             previous_state = self._grabber.device_save_state() if self._grabber.is_device_valid else None
             previous_axes = self._software_flip_axes

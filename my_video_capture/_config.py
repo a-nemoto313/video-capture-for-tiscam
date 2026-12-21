@@ -18,25 +18,20 @@ def validate_rotation(rotation: int) -> None:
         raise ValueError("rotation には 0 または 180 を指定してください。")
 
 
-def _capture_state(devices: Any, serial: Optional[str]) -> bytearray:
+def _capture_state(devices: Any) -> bytearray:
     """IC Capture 4 のカメラ設定を IC4 のデバイス状態に変換する。"""
     if not isinstance(devices, list) or not devices:
         raise ValueError("devices にカメラ設定が必要です。")
-    if len(devices) > 1 and serial is None:
-        raise ValueError("複数台の設定では device にシリアル番号を指定してください。")
-    # 一意名で照合し、device 指定時はシリアル番号でさらに絞り込む。
-    connected = ic4.DeviceEnum.devices()
-    matches = []
-    for entry in devices:
-        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
-            raise ValueError("カメラの name が必要です。")
-        for item in connected:
-            if item.unique_name == entry["name"] and (serial is None or item.serial == serial):
-                matches.append((item, entry.get("state")))
+    if len(devices) > 1:
+        raise ValueError("IC Capture 4 の設定は 1 台分だけ指定してください。")
+    entry = devices[0]
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
+        raise ValueError("カメラの name が必要です。")
+    matches = [item for item in ic4.DeviceEnum.devices() if item.unique_name == entry["name"]]
     if len(matches) != 1:
-        target = serial if serial is not None else devices[0]["name"]
-        raise ValueError(f"設定と接続中のカメラを一意に照合できません。{target}")
-    device, properties = matches[0]
+        raise ValueError(f"設定と接続中のカメラを一意に照合できません。{entry['name']}")
+    device = matches[0]
+    properties = entry.get("state")
     if not isinstance(properties, dict):
         raise ValueError("カメラの state が必要です。")
     state = {
@@ -47,7 +42,7 @@ def _capture_state(devices: Any, serial: Optional[str]) -> bytearray:
     return bytearray(json.dumps(state), "utf-8")
 
 
-def read_config(path: Path, serial: Optional[str] = None) -> _Config:
+def read_config(path: Path) -> _Config:
     """撮影を止める前に設定ファイルの形式と向きを確認する。"""
     try:
         config = json.loads(path.read_bytes())
@@ -58,11 +53,9 @@ def read_config(path: Path, serial: Optional[str] = None) -> _Config:
     except (OSError, ValueError) as error:
         raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
     capture = "devices" in config and "device" not in config and "ic4_state" not in config
-    if serial is not None and not capture:
-        raise ValueError("device を併用できるのは IC Capture 4 の設定だけです。")
     try:
         if capture:
-            return _capture_state(config["devices"], serial), None
+            return _capture_state(config["devices"]), None
         if "ic4_state" not in config:
             return None
         state = bytearray(base64.b64decode(config["ic4_state"], validate=True))

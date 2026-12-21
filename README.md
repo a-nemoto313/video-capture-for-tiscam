@@ -54,24 +54,21 @@ finally:
 
 カメラを開いた直後や再接続直後は、最初のフレームが届くまでに 1 秒以上かかることがあります。上の例では、接続中にタイムアウトしても次のループで取得を続けます。初回のタイムアウトだけでフレーム停止と判断しないでください。
 
-設定ファイルとシリアル番号を両方省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
+設定ファイルを省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
 
 `cap.available_output_formats()` は、接続したカメラの現在の入力形式と IC4 の変換能力から、NumPy 配列で取得できる出力形式名を返します。撮影中に一覧を確認できます。たとえば一覧に `"Mono16"` があれば、`cap.set_output_format("Mono16")` で、以降の `read()` は2次元の `uint16` 配列を返します。`"Mono8"` は2次元の `uint8`、`"BGR8"` は既定の3チャンネルに戻します。形式を変更すると撮影を再開します。モノクロ入力から BGR8 へ直接変換できず、Mono8 が利用できる場合は、Mono8 の輝度値を B・G・R に複製します。出力形式はインスタンス単位の設定です。
 
-初めて設定ファイルを作るときは、`list_devices()` で対象のシリアル番号を確認し、その個体の設定を保存できます。
+初めて設定ファイルを作るときは、対象のカメラだけを接続して設定を保存します。
 
 ```python
-from my_video_capture import MyVideoCapture, list_devices
+from my_video_capture import MyVideoCapture
 
-print(list_devices())  # 例: [{"model_name": "DFK ...", "serial": "01234567"}]
-with MyVideoCapture(device="01234567") as cap:
+with MyVideoCapture() as cap:
     cap.show_property_dialog()
     cap.save_properties("camera.json")
 ```
 
-`device` にはシリアル番号を文字列で指定してください。数値を渡すと `TypeError` になります。IC Capture 4 形式を除き、`config_file_path` と `device` の同時指定は `ValueError` になります。
-
-未接続などで対象のカメラを一意に特定できない場合、設定ファイルなしでの起動時は `ConnectionError`、IC Capture 4 形式の読み込み時は `IC4Exception`（`InvalidParamVal`）になります。`IC4Exception` は `from my_video_capture import IC4Exception` でインポートできます。
+設定ファイルなしで起動したときにカメラが見つからなければ `ConnectionError` になります。
 
 OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるように、上の例のように `timeout_ms` を指定してください。`auto_reconnect=True` で既定の `read()` を使うと、切断中も復帰まで無期限に待機します。
 
@@ -86,7 +83,7 @@ OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるよう
 ```python
 from my_video_capture import MyVideoCapture
 
-with MyVideoCapture(device="42620074") as left, MyVideoCapture(device="20520264") as right:
+with MyVideoCapture("left.json") as left, MyVideoCapture("right.json") as right:
     cameras = (left, right)
     for cap in cameras:
         cap.set_software_trigger(True)
@@ -180,20 +177,10 @@ with MyVideoCapture(auto_reconnect=True, on_reconnect=lambda: print("撮影を�
 `cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。
 
 `MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `ic4.IC4Exception` になります。
+`from my_video_capture import IC4Exception` で例外クラスをインポートし、`except IC4Exception:` で捕捉できます。
 
-IC Capture 4 の設定 JSON に複数台が登録されている場合は、`device` に対象のシリアル番号を文字列で指定します。登録が 1 台なら省略できます。
-
-```python
-from my_video_capture import MyVideoCapture
-
-config = "camera2.json"
-with MyVideoCapture(config_file_path=config, device="42620074") as cap1, \
-     MyVideoCapture(config_file_path=config, device="20520264") as cap2:
-    ok1, frame1 = cap1.read(timeout_ms=6000)
-    ok2, frame2 = cap2.read(timeout_ms=6000)
-```
-
-再読み込み時も `cap1.load_properties(config, device="42620074")` のように指定します。接続中のカメラの一意名と `devices` 内の `name` を照合し、該当する設定が 1 件のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。設定ファイルと `device` を併用できるのは IC Capture 4 形式だけです。
+IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意してください。複数台が登録されたファイルは、起動時も再読み込み時も `IC4Exception`（`InvalidParamVal`）になります。
+接続中のカメラの一意名と `devices` 内の `name` を照合し、一致するカメラが 1 台のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。
 
 読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_properties()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
 
