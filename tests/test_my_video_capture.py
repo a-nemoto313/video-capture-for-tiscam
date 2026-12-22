@@ -14,7 +14,7 @@ from weakref import ref
 import imagingcontrol4 as ic4
 import numpy as np
 
-from my_video_capture import CameraError, MyVideoCapture
+from my_video_capture import CameraConfigError, CameraConnectionError, CameraError, CameraStateError, MyVideoCapture
 from my_video_capture._stream import _TriggerListener
 
 
@@ -91,7 +91,7 @@ class MyVideoCaptureTest(unittest.TestCase):
     @patch("my_video_capture._stream._TriggerSink")
     def test_software_trigger_and_return_to_continuous_capture(self, trigger_sink):
         with MyVideoCapture() as cap:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(CameraStateError):
                 cap.software_trigger()
             cap.set_software_trigger(True)
             self.properties.set_value.assert_has_calls([
@@ -108,8 +108,20 @@ class MyVideoCaptureTest(unittest.TestCase):
             cap.set_software_trigger(False)
             self.properties.set_value.assert_called_with("TriggerMode", "Off")
             self.grabber.stream_setup.assert_called_with(self.new_sink)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(CameraStateError):
                 cap.software_trigger()
+
+    @patch("my_video_capture._stream._TriggerSink")
+    def test_trigger_distinguishes_stopped_stream_from_disconnection(self, trigger_sink):
+        with MyVideoCapture() as camera:
+            camera.set_software_trigger(True)
+            self.grabber.is_streaming = False
+            with self.assertRaises(CameraStateError):
+                camera.software_trigger()
+            self.grabber.is_device_valid = False
+            with self.assertRaises(CameraConnectionError):
+                camera.software_trigger()
+            self.properties.execute_command.assert_not_called()
 
     @patch("my_video_capture._stream._TriggerSink")
     def test_trigger_mode_property_restarts_once_with_the_matching_sink(self, trigger_sink):
@@ -127,7 +139,7 @@ class MyVideoCaptureTest(unittest.TestCase):
 
             camera.set_property("TriggerMode", "Off", restart_stream=True)
             self.grabber.stream_setup.assert_called_with(self.new_sink)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(CameraStateError):
                 camera.software_trigger()
             self.assertEqual(self.grabber.stream_stop.call_count, 2)
             self.assertEqual(self.grabber.stream_setup.call_count, 3)
@@ -144,7 +156,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             camera.set_property("TriggerSource", "Line0")
             camera.set_property("TriggerMode", "On")
             self.grabber.stream_stop.assert_not_called()
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(CameraStateError):
                 camera.software_trigger()
 
             camera.set_property("TriggerSource", "Software")
@@ -155,7 +167,7 @@ class MyVideoCaptureTest(unittest.TestCase):
 
             camera.set_property("TriggerSource", "Line0")
             self.grabber.stream_setup.assert_called_with(self.new_sink)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(CameraStateError):
                 camera.software_trigger()
 
     @patch("my_video_capture._stream._TriggerSink")
@@ -170,7 +182,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             camera.software_trigger()
             camera.set_property("TriggerMode", False)
             self.grabber.stream_setup.assert_called_with(self.new_sink)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(CameraStateError):
                 camera.software_trigger()
 
     @patch("my_video_capture._stream._TriggerSink")
@@ -201,7 +213,7 @@ class MyVideoCaptureTest(unittest.TestCase):
                 path.write_text(json.dumps({"devices": [{"name": "camera-a", "state": values}]}))
                 camera.load_properties(path)
                 self.grabber.stream_setup.assert_called_with(self.original_sink)
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(CameraStateError):
                     camera.software_trigger()
         self.properties.execute_command.assert_called_once_with("TriggerSoftware")
 
@@ -268,7 +280,7 @@ class MyVideoCaptureTest(unittest.TestCase):
                 values["TriggerMode"] = "Off"
                 camera.show_property_dialog()
                 self.grabber.stream_setup.assert_called_with(self.new_sink)
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(CameraStateError):
                     camera.software_trigger()
 
     @patch.object(ic4.Library, "init")
@@ -298,7 +310,7 @@ class MyVideoCaptureTest(unittest.TestCase):
 
     def test_no_camera_connected(self):
         self.devices.return_value = []
-        with self.assertRaises(ConnectionError):
+        with self.assertRaises(CameraConnectionError):
             MyVideoCapture()
         self.grabber.device_open.assert_not_called()
 
@@ -311,22 +323,29 @@ class MyVideoCaptureTest(unittest.TestCase):
         with MyVideoCapture() as camera:
             self.assertEqual(camera.list_available_properties(), ["Gain"])
 
-    def test_property_list_rejects_disconnected_and_released_cameras(self):
-        self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_valid", False)
-        for released in (False, True):
-            with self.subTest(released=released):
-                self.grabber.is_device_valid = True
-                with MyVideoCapture() as camera:
-                    if released:
-                        camera.release()
-                    else:
-                        self.grabber.is_device_valid = False
-                    with patch.object(
-                        type(self.grabber), "device_property_map", new_callable=PropertyMock, create=True
-                    ) as props:
-                        with self.assertRaises(ConnectionError):
-                            camera.list_available_properties()
-                        props.assert_not_called()
+    def test_operations_distinguish_disconnected_and_released_cameras(self):
+        def check_operations(expected):
+            self.assertRaises(expected, camera.list_available_properties)
+            self.assertRaises(expected, camera.get_property_info, "Gain")
+            self.assertRaises(expected, camera.set_property, "Gain", 1)
+            self.assertRaises(expected, camera.save_properties, Path(folder) / "camera.json")
+            self.assertRaises(expected, camera.available_output_formats)
+            self.assertRaises(expected, camera.set_output_format, "Mono8")
+            self.assertRaises(expected, camera.restart_stream)
+            self.assertRaises(expected, camera.set_software_trigger, True)
+            self.assertRaises(expected, camera.software_trigger)
+            self.assertRaises(expected, camera.set_flip, horizontal=True)
+            self.assertEqual(camera.read(0), (False, None))
+
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera, patch.object(
+            type(self.grabber), "device_property_map", new_callable=PropertyMock, create=True
+        ) as props:
+            self.grabber.is_device_valid = False
+            check_operations(CameraConnectionError)
+            camera.release()
+            check_operations(CameraStateError)
+            props.assert_not_called()
+            self.grabber.stream_stop.assert_not_called()
 
     def test_property_list_rejects_release_while_dialog_is_open(self):
         self.properties.all = []
@@ -334,7 +353,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         def release_during_dialog(*args, **kwargs):
             camera.release()
             self.grabber.device_close.assert_not_called()
-            with self.assertRaises(ConnectionError):
+            with self.assertRaises(CameraStateError):
                 camera.list_available_properties()
 
         with MyVideoCapture() as camera, patch.object(ic4, "Dialogs", create=True) as dialogs:
@@ -342,15 +361,27 @@ class MyVideoCaptureTest(unittest.TestCase):
             with patch.object(ic4, "PropertyDialogFlags", create=True):
                 camera.show_property_dialog()
             self.grabber.device_close.assert_called_once_with()
-
-    def test_property_list_keeps_sdk_error_when_connected(self):
-        error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "enumeration failed")
-        with MyVideoCapture() as camera, patch.object(
-            type(self.properties), "all", new=PropertyMock(side_effect=error), create=True
-        ):
-            with self.assertRaises(CameraError) as caught:
+            with self.assertRaises(CameraStateError):
                 camera.list_available_properties()
-            self.assertIs(caught.exception.__cause__, error)
+
+    def test_camera_error_catches_sdk_failures_and_preserves_the_cause(self):
+        with MyVideoCapture() as camera:
+            for code, expected in (
+                (ic4.ErrorCode.DeviceNotFound, CameraConnectionError),
+                (ic4.ErrorCode.DeviceInvalid, CameraConnectionError),
+                (ic4.ErrorCode.InvalidOperation, CameraStateError),
+                (ic4.ErrorCode.DeviceError, CameraError),
+            ):
+                error = ic4.IC4Exception(code, "enumeration failed")
+                with self.subTest(code=code), patch.object(
+                    type(self.properties), "all", new=PropertyMock(side_effect=error), create=True
+                ):
+                    with self.assertRaises(CameraError) as caught:
+                        camera.list_available_properties()
+                    self.assertIs(type(caught.exception), expected)
+                    self.assertNotIsInstance(caught.exception, (ConnectionError, RuntimeError))
+                    self.assertEqual(str(caught.exception), error.message)
+                    self.assertIs(caught.exception.__cause__, error)
 
     def test_set_property_updates_reconnect_state_only_after_success(self):
         with MyVideoCapture(auto_reconnect=True) as cap:
@@ -647,7 +678,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         with TemporaryDirectory() as folder:
             config = Path(folder) / "camera.json"
             config.write_text("{}", encoding="utf8")
-            with self.assertRaises(CameraError):
+            with self.assertRaises(CameraConnectionError):
                 camera.load_properties(config)
             self.assertEqual(camera._software_flip_axes, (0,))
             camera.load_properties(config)
@@ -685,7 +716,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "camera.json"
             path.write_text(json.dumps({"devices": entries}), encoding="utf8")
-            with self.assertRaises(CameraError):
+            with self.assertRaises(CameraConfigError):
                 MyVideoCapture(path)
         self.grabber.device_open_from_state.assert_not_called()
 
@@ -693,12 +724,43 @@ class MyVideoCaptureTest(unittest.TestCase):
         entry = {"name": "camera-a", "state": {}}
         with TemporaryDirectory() as folder, MyVideoCapture() as camera:
             path = Path(folder) / "camera.json"
-            for devices in ([], [entry, entry], [{"name": "camera-a"}], [{"name": "missing", "state": {}}]):
+            for devices in ([], [entry, entry], [{"name": "camera-a"}], [{"name": "missing"}]):
                 path.write_text(json.dumps({"devices": devices}), encoding="utf8")
-                with self.subTest(devices=devices), self.assertRaises(CameraError):
+                with self.subTest(devices=devices), self.assertRaises(CameraConfigError):
                     camera.load_properties(path)
             self.grabber.stream_stop.assert_not_called()
             self.grabber.device_close.assert_not_called()
+
+    def test_missing_camera_in_capture_config_is_a_connection_error(self):
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            path.write_text('{"devices": [{"name": "missing", "state": {}}]}', encoding="utf8")
+            with self.assertRaisesRegex(CameraConnectionError, "missing"):
+                camera.load_properties(path)
+            self.grabber.device_close.assert_not_called()
+            with self.assertRaisesRegex(CameraConnectionError, "missing"):
+                MyVideoCapture(path)
+            self.grabber.device_open_from_state.assert_not_called()
+
+    def test_ambiguous_connected_devices_are_not_a_config_error(self):
+        self.devices.return_value = [self.device, self.device]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text('{"devices": [{"name": "camera-a", "state": {}}]}', encoding="utf8")
+            with self.assertRaises(CameraError) as caught:
+                MyVideoCapture(path)
+            self.assertNotIsInstance(caught.exception, CameraConfigError)
+            self.grabber.device_open.assert_not_called()
+
+    def test_missing_camera_in_saved_config_preserves_sdk_error(self):
+        error = ic4.IC4Exception(ic4.ErrorCode.DeviceNotFound, "camera-b missing")
+        self.grabber.device_open_from_state.side_effect = error
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text('{"ic4_state": "YQ==", "flip": [false, false]}', encoding="utf8")
+            with self.assertRaises(CameraConnectionError) as caught:
+                MyVideoCapture(path)
+            self.assertIs(caught.exception.__cause__, error)
 
     def test_config_errors_at_both_entry_points(self):
         camera = MyVideoCapture()
@@ -707,18 +769,103 @@ class MyVideoCaptureTest(unittest.TestCase):
             for open_config in (MyVideoCapture, camera.load_properties):
                 with self.assertRaises(FileNotFoundError):
                     open_config(path)
-                path.write_text("{", encoding="utf8")
-                with self.assertRaises(CameraError):
+                denied = PermissionError("access denied")
+                with patch.object(Path, "read_bytes", side_effect=denied), self.assertRaises(CameraConfigError) as caught:
                     open_config(path)
+                self.assertIs(caught.exception.__cause__, denied)
+                self.assertIn(str(path), str(caught.exception))
+                path.write_text("{", encoding="utf8")
+                with self.assertRaises(CameraError) as caught:
+                    open_config(path)
+                self.assertIsInstance(caught.exception, CameraConfigError)
+                self.assertIsInstance(caught.exception.__cause__, json.JSONDecodeError)
                 path.write_text('{"serial":"camera-b"}', encoding="utf8")
                 self.grabber.device_open_from_state_file.side_effect = ic4.IC4Exception(
                     ic4.ErrorCode.DeviceInvalid, "camera-b missing"
                 )
-                with self.assertRaises(CameraError) as caught:
+                with self.assertRaises(CameraConnectionError) as caught:
                     open_config(path)
                 self.assertEqual(str(caught.exception), "camera-b missing")
                 self.assertIs(caught.exception.__cause__, self.grabber.device_open_from_state_file.side_effect)
                 path.unlink()
+
+    def test_invalid_saved_state_keeps_stream_running(self):
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            for encoded in (None, 42, "", "not-base64!"):
+                path.write_text(json.dumps({"ic4_state": encoded, "flip": [False, False]}), encoding="utf8")
+                with self.subTest(encoded=encoded), self.assertRaises(CameraConfigError):
+                    camera.load_properties(path)
+            self.grabber.device_close.assert_not_called()
+            self.grabber.device_open_from_state.assert_not_called()
+
+    def test_sdk_config_read_errors_preserve_the_cause_without_opening_another_camera(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text("{}", encoding="utf8")
+            for code, expected in (
+                (ic4.ErrorCode.FilePathNotFound, FileNotFoundError),
+                (ic4.ErrorCode.FileAccessDenied, CameraConfigError),
+                (ic4.ErrorCode.FileFailedToReadData, CameraConfigError),
+                (ic4.ErrorCode.ParseError, CameraConfigError),
+            ):
+                error = ic4.IC4Exception(code, "failed to read state")
+                self.grabber.device_open_from_state_file.side_effect = error
+                with self.subTest(code=code), self.assertRaises(expected) as caught:
+                    MyVideoCapture(path)
+                self.assertIs(caught.exception.__cause__, error)
+                if expected is FileNotFoundError:
+                    self.assertEqual(caught.exception.filename, str(path))
+                else:
+                    self.assertIn(str(path), str(caught.exception))
+            self.devices.assert_not_called()
+            self.grabber.device_open.assert_not_called()
+
+    def test_sdk_parse_error_restores_previous_stream_on_reload(self):
+        error = ic4.IC4Exception(ic4.ErrorCode.ParseError, "invalid state")
+        previous = bytearray(b"previous")
+        self.grabber.device_save_state.return_value = previous
+        self.grabber.device_open_from_state.side_effect = [error, None]
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            path.write_text('{"ic4_state": "YQ==", "flip": [false, false]}', encoding="utf8")
+            with self.assertRaises(CameraConfigError) as caught:
+                camera.load_properties(path)
+            self.assertIs(caught.exception.__cause__, error)
+            self.assertEqual(self.grabber.device_open_from_state.call_args_list, [call(bytearray(b"a")), call(previous)])
+            self.assertTrue(camera.read(1)[0])
+            self.new_sink.snap_single.assert_called_once_with(1)
+
+    def test_config_application_and_stream_errors_are_not_read_errors(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "camera.json"
+            path.write_text("{}", encoding="utf8")
+            for operation, code in (
+                ("device_open_from_state_file", ic4.ErrorCode.Incomplete),
+                ("device_open_from_state_file", ic4.ErrorCode.InvalidParamVal),
+                ("stream_setup", ic4.ErrorCode.ParseError),
+            ):
+                error = ic4.IC4Exception(code, "failed to apply settings")
+                with self.subTest(code=code), patch.object(self.grabber, operation, side_effect=error):
+                    with self.assertRaises(CameraError) as caught:
+                        MyVideoCapture(path)
+                    self.assertIs(type(caught.exception), CameraError)
+                    self.assertIs(caught.exception.__cause__, error)
+            self.grabber.device_open.assert_not_called()
+
+    def test_failed_rollback_after_parse_error_is_not_a_config_error(self):
+        parse_error = ic4.IC4Exception(ic4.ErrorCode.ParseError, "invalid state")
+        restore_error = ic4.IC4Exception(ic4.ErrorCode.Incomplete, "restore failed")
+        self.grabber.device_open_from_state_file.side_effect = parse_error
+        self.grabber.device_open_from_state.side_effect = restore_error
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            path.write_text("{}", encoding="utf8")
+            with self.assertRaises(CameraError) as caught:
+                camera.load_properties(path)
+            self.assertIs(type(caught.exception), CameraError)
+            self.assertIs(caught.exception.__cause__, restore_error)
+            self.assertIs(restore_error.__context__.__cause__, parse_error)
 
     def test_save_and_load_preserve_centering_and_manual_offsets(self):
         state = {
@@ -811,10 +958,19 @@ class MyVideoCaptureTest(unittest.TestCase):
             path = Path(folder) / "camera.json"
             for settings in ({"rotation": 180}, {"flip": True}, {"flip": [False]}, {"flip": [0, 1]}):
                 path.write_text(json.dumps({"ic4_state": "YQ==", **settings}), encoding="utf8")
-                with self.subTest(settings=settings), self.assertRaises(CameraError):
+                with self.subTest(settings=settings), self.assertRaises(CameraConfigError):
                     camera.load_properties(path)
             self.grabber.stream_stop.assert_not_called()
             self.grabber.device_close.assert_not_called()
+
+    def test_nonblocking_dialog_start_failure_keeps_cause_and_clears_dialog_state(self):
+        error = RuntimeError("thread start failed")
+        with MyVideoCapture() as camera, patch("my_video_capture.my_video_capture.Thread") as thread:
+            thread.return_value.start.side_effect = error
+            with self.assertRaises(CameraError) as caught:
+                camera.show_property_dialog(blocking=False)
+            self.assertIs(caught.exception.__cause__, error)
+            self.assertFalse(camera._dialog_open)
 
     def test_nonblocking_dialog_keeps_reading_and_remembers_changes(self):
         entered, dismissed, saved = Event(), Event(), Event()
@@ -832,8 +988,12 @@ class MyVideoCaptureTest(unittest.TestCase):
                 camera.show_property_dialog(blocking=False)
                 self.assertTrue(entered.wait(1))
                 self.assertTrue(camera.read(1)[0])
-                with self.assertRaises(RuntimeError):
+                with self.assertRaises(CameraStateError):
                     camera.set_property("Gain", 1)
+                with self.assertRaises(CameraStateError):
+                    camera.show_property_dialog()
+                with self.assertRaises(CameraStateError):
+                    camera.load_properties("camera.json")
             finally:
                 dismissed.set()
             self.assertTrue(saved.wait(1))
@@ -961,11 +1121,37 @@ class MyVideoCaptureTest(unittest.TestCase):
             config.write_text("{}", encoding="utf-8")
             camera.load_properties(config)
         self.grabber.is_device_open = True
+        self.grabber.is_device_valid = True
+        self.properties.all = []
+        self.assertEqual(camera.list_available_properties(), [])
         camera.release()
 
         self.assertEqual(self.grabber.event_add_device_lost.call_count, 2)
         self.assertEqual(self.grabber.event_remove_device_lost.call_args_list, [call(initial_token), call(replacement_token)])
         on_disconnect.assert_not_called()
+
+    @patch("my_video_capture.my_video_capture.Thread")
+    def test_reconnect_thread_start_failure_preserves_cause_and_allows_retry(self, thread):
+        error = RuntimeError("thread start failed")
+        thread.return_value.start.side_effect = [error, None, error, None]
+        with self.assertRaises(CameraError) as caught:
+            MyVideoCapture(auto_reconnect=True)
+        self.assertIs(caught.exception.__cause__, error)
+        self.grabber.event_remove_device_lost.assert_called_once_with(self.grabber.event_add_device_lost.return_value)
+
+        with TemporaryDirectory() as folder, MyVideoCapture(auto_reconnect=True) as camera:
+            camera.release()
+            self.grabber.is_device_valid = False
+            path = Path(folder) / "camera.json"
+            path.write_text("{}", encoding="utf8")
+            with self.assertRaises(CameraError) as caught:
+                camera.load_properties(path)
+            self.assertIs(caught.exception.__cause__, error)
+            with self.assertRaises(CameraStateError):
+                camera.list_available_properties()
+            camera.load_properties(path)
+            self.assertEqual(thread.return_value.start.call_count, 4)
+        self.assertEqual(self.grabber.event_remove_device_lost.call_count, 4)
 
     def test_start_failure_unregisters_disconnect_callback(self):
         self.grabber.stream_setup.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "start failed")
@@ -1349,7 +1535,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         camera = MyVideoCapture(auto_reconnect=True)
         self.addCleanup(camera.release)
 
-        with self.assertRaises(ConnectionError):
+        with self.assertRaises(CameraConnectionError):
             camera.set_property("ExposureTime", 5000, restart_stream=True)
 
         captured = []
@@ -1512,7 +1698,9 @@ class MyVideoCaptureTest(unittest.TestCase):
                     else:
                         self.grabber.is_device_valid = False
 
-                    with self.assertRaisesRegex(ConnectionError, "カメラに接続されていません"):
+                    expected = CameraStateError if released else CameraConnectionError
+                    message = "解放済み" if released else "カメラに接続されていません"
+                    with self.assertRaisesRegex(expected, message):
                         camera.show_property_dialog()
                     self.assertFalse(camera._dialog_open)
             dialogs.grabber_device_properties.assert_not_called()

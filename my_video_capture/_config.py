@@ -10,6 +10,7 @@ from typing import Any, Optional, Tuple, Union
 import imagingcontrol4 as ic4
 
 from . import _properties
+from ._errors import CameraConfigError, CameraError
 
 
 _Path = Union[str, PathLike]
@@ -25,13 +26,15 @@ def _capture_state(devices: Any) -> bytearray:
     entry = devices[0]
     if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"]:
         raise ValueError("カメラの name が必要です。")
-    matches = [item for item in ic4.DeviceEnum.devices() if item.unique_name == entry["name"]]
-    if len(matches) != 1:
-        raise ValueError(f"設定と接続中のカメラを一意に照合できません。{entry['name']}")
-    device = matches[0]
     properties = entry.get("state")
     if not isinstance(properties, dict):
         raise ValueError("カメラの state が必要です。")
+    matches = [item for item in ic4.DeviceEnum.devices() if item.unique_name == entry["name"]]
+    if not matches:
+        raise ic4.IC4Exception(ic4.ErrorCode.DeviceNotFound, f"設定に記録されたカメラ「{entry['name']}」が見つかりません。")
+    if len(matches) > 1:
+        raise CameraError(f"設定と接続中のカメラを一意に照合できません。{entry['name']}")
+    device = matches[0]
     state = {
         "device": {"unique_name": device.unique_name, "model_name": device.model_name, "serial": device.serial},
         "driver_properties": {},
@@ -49,19 +52,22 @@ def read_config(path: Path) -> _Config:
     except FileNotFoundError:
         raise
     except (OSError, ValueError) as error:
-        raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
+        raise CameraConfigError(f"設定を読み込めません。{path}: {error}") from error
     capture = "devices" in config and "device" not in config and "ic4_state" not in config
     try:
         if capture:
             return _capture_state(config["devices"]), None
         if "ic4_state" not in config:
             return None
-        state = bytearray(base64.b64decode(config["ic4_state"], validate=True))
+        encoded = config["ic4_state"]
+        if not isinstance(encoded, str) or not encoded:
+            raise ValueError("ic4_state には Base64 の文字列が必要です。")
+        state = bytearray(base64.b64decode(encoded, validate=True))
         flips = config.get("flip")
         if not isinstance(flips, list) or len(flips) != 2 or not all(type(v) is bool for v in flips):
             raise ValueError("flip には左右・上下の順で 2 つの真偽値を指定してください。")
-    except (ValueError, TypeError) as error:
-        raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
+    except ValueError as error:
+        raise CameraConfigError(f"設定を読み込めません。{path}: {error}") from error
     return state, (flips[0], flips[1])
 
 
