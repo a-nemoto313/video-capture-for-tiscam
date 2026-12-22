@@ -23,7 +23,7 @@ _Path = Union[str, PathLike]
 _Config = Optional[Tuple[bytearray, Optional[Tuple[bool, bool]]]]
 
 
-def _capture_state(devices: Any) -> bytearray:
+def _build_state_from_ic_capture(devices: Any) -> bytearray:
     """IC Capture 4 のカメラ設定から IC4 形式のカメラの識別情報と撮影設定を生成する。
 
     1 台分の設定に含まれる name を IC4 が検出したカメラの unique_name と照合する。
@@ -100,7 +100,7 @@ def read_config(path: Path) -> _Config:
     capture = "devices" in config and "device" not in config and "ic4_state" not in config
     try:
         if capture:
-            return _capture_state(config["devices"]), None
+            return _build_state_from_ic_capture(config["devices"]), None
         if "ic4_state" not in config:
             return None
         encoded = config["ic4_state"]

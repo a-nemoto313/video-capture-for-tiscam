@@ -128,23 +128,23 @@ class _TriggerSink(ic4.QueueSink):
 _Sink = Union[ic4.SnapSink, _TriggerSink]
 
 
-def create_sink(pixel_format: ic4.PixelFormat, software_trigger: bool) -> _Sink:
+def create_sink(pixel_format: ic4.PixelFormat, use_trigger_queue: bool) -> _Sink:
     """撮影方式と要求画素形式に合う画像受信用シンクを生成する。
 
     Args:
         pixel_format: シンクが受信する画像の画素形式。
-        software_trigger: True なら _TriggerSink、False なら IC4 の SnapSink を生成する。
+        use_trigger_queue: True なら _TriggerSink、False なら IC4 の SnapSink を生成する。
 
     Returns:
         Grabber にまだ接続されていない画像受信用シンク。
     """
-    if software_trigger:
+    if use_trigger_queue:
         return _TriggerSink(pixel_format)
     return ic4.SnapSink(accepted_pixel_formats=[pixel_format])
 
 
 def setup_stream(
-    grabber: ic4.Grabber, output_format: ic4.PixelFormat, software_trigger: bool
+    grabber: ic4.Grabber, output_format: ic4.PixelFormat, use_trigger_queue: bool
 ) -> Tuple[_Sink, bool]:
     """撮影を開始し、受信先と Mono8 から BGR8 への変換要否を返す。
 
@@ -159,7 +159,7 @@ def setup_stream(
     Args:
         grabber: 対象カメラを開いている Grabber。
         output_format: read() が返す画像の画素形式。
-        software_trigger: トリガー発行後のフレームをキューに保持する方式なら True。
+        use_trigger_queue: トリガー発行後のフレームをキューに保持する方式なら True。
 
     Returns:
         撮影中の画像受信用シンクと、受信した Mono8 を BGR8 に展開する必要があるかを示す真偽値。
@@ -168,18 +168,18 @@ def setup_stream(
     Raises:
         ic4.IC4Exception: ストリームを開始できないか、指定の形式へ変換できない場合。
     """
-    sink = create_sink(output_format, software_trigger)
+    sink = create_sink(output_format, use_trigger_queue)
     try:
         grabber.stream_setup(sink)
     except ic4.IC4Exception as error:
         if error.code != ic4.ErrorCode.ConversionNotSupported or output_format != ic4.PixelFormat.BGR8:
             raise
-        source = _image.source_format(grabber.device_property_map)
-        if source is None or not source.name.startswith("Mono"):
+        source_format = _image.source_format(grabber.device_property_map)
+        if source_format is None or not source_format.name.startswith("Mono"):
             raise
-        if "Mono8" not in _image.available_output_formats(source, current=None):
+        if "Mono8" not in _image.list_available_output_formats(source_format, current=None):
             raise
-        sink = create_sink(ic4.PixelFormat.Mono8, software_trigger)
+        sink = create_sink(ic4.PixelFormat.Mono8, use_trigger_queue)
         grabber.stream_setup(sink)
         return sink, True
     return sink, False

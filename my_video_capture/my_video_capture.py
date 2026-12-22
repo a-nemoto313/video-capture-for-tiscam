@@ -185,8 +185,8 @@ class MyVideoCapture:
                     if not devices:
                         raise CameraConnectionError("IC4 対応カメラが見つかりません。")
                     self._grabber.device_open(devices[0])
-                self._start_after_open()
-                self._remember_camera_state()
+                self._start_capture_after_open()
+                self._save_reconnect_state()
             except BaseException:
                 self._release_resources()
                 raise
@@ -367,13 +367,13 @@ class MyVideoCapture:
             self._release_resources()
 
     @_translate_camera_errors
-    def save_properties(self, file_path: _Path) -> None:
+    def save_config(self, config_file_path: _Path) -> None:
         """カメラの識別情報と撮影設定、画像の向きを同じ JSON に保存する。
 
         flip に左右・上下の順で反転の有無を保存する。
 
         Args:
-            file_path: 保存先のパス。
+            config_file_path: 保存先のパス。
 
         Raises:
             CameraConnectionError: カメラに接続されていない場合。
@@ -384,7 +384,7 @@ class MyVideoCapture:
         with self._lock:
             self._check_connected()
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
-            _config.save_config(file_path, _config.get_device_state(self._grabber), flips)
+            _config.save_config(config_file_path, _config.get_device_state(self._grabber), flips)
 
     def _open_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。
@@ -426,7 +426,7 @@ class MyVideoCapture:
         if flips is not None:
             self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
 
-    def _start_after_open(self) -> None:
+    def _start_capture_after_open(self) -> None:
         """カメラを開いた直後の設定に合わせて受信方式を選ぶ。
 
         起動、設定ファイルの適用、再接続に共通の処理。
@@ -439,7 +439,7 @@ class MyVideoCapture:
         self._software_trigger = _properties.detect_software_trigger(self._grabber.device_property_map)
         self._start_stream()
 
-    def _update_trigger_mode(self) -> bool:
+    def _refresh_trigger_mode(self) -> bool:
         """設定変更後のトリガー状態を読み直し、受信方式の変更を反映する。
 
         ソフトウェアトリガー用の受信キューが必要か以前の判定と比較する。
@@ -463,7 +463,7 @@ class MyVideoCapture:
         return True
 
     @_translate_camera_errors
-    def load_properties(self, config_file_path: _Path) -> None:
+    def load_config(self, config_file_path: _Path) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
         ファイルの読み取りと基本形式の検証は撮影の停止前に行い、不必要な撮影中断を防ぐ。
@@ -496,8 +496,8 @@ class MyVideoCapture:
             self._close_device()
             try:
                 self._open_config(config_path, config)
-                self._start_after_open()
-                self._remember_camera_state()
+                self._start_capture_after_open()
+                self._save_reconnect_state()
             except (FileNotFoundError, CameraConfigError, ic4.IC4Exception) as load_error:
                 self._close_device()
                 self._software_flip_axes = previous_axes
@@ -505,7 +505,7 @@ class MyVideoCapture:
                 if previous_state is not None:
                     try:
                         self._grabber.device_open_from_state(previous_state)
-                        self._start_after_open()
+                        self._start_capture_after_open()
                     except ic4.IC4Exception as restore_error:
                         self._close_device()
                         # 設定変更による切断では、SDK の切断通知が届かないことがある。
@@ -519,7 +519,7 @@ class MyVideoCapture:
             self._released = False
 
     @_translate_camera_errors
-    def set_software_trigger(self, enabled: bool) -> None:
+    def set_software_trigger_enabled(self, enabled: bool) -> None:
         """撮影を再開し、ソフトウェアトリガー撮影と連続撮影を切り替える。
 
         設定前に撮影を停止する。有効時はトリガー用のキューシンク、無効時は
@@ -537,11 +537,11 @@ class MyVideoCapture:
         if not isinstance(enabled, bool):
             raise TypeError("enabled には bool を指定してください。")
         with self._camera_setting_change("トリガー", restart_stream=True):
-            _properties.set_software_trigger(self._grabber.device_property_map, enabled)
+            _properties.set_software_trigger_enabled(self._grabber.device_property_map, enabled)
             self._software_trigger = enabled
 
     @_translate_camera_errors
-    def software_trigger(self) -> None:
+    def fire_software_trigger(self) -> None:
         """画像の到着を待たずに、接続中のカメラにトリガーを発行する。
 
         TriggerSoftware コマンドを実行する。撮影済みの画像はキューシンクに保持され、
@@ -556,7 +556,7 @@ class MyVideoCapture:
             self._check_dialog_closed()
             self._check_connected()
             if not self._software_trigger:
-                raise CameraStateError("先に set_software_trigger(True) を呼び出してください。")
+                raise CameraStateError("先に set_software_trigger_enabled(True) を呼び出してください。")
             if self._sink is None or not self._grabber.is_streaming:
                 raise CameraStateError("カメラが撮影中ではありません。")
             self._grabber.device_property_map.execute_command(ic4.PropId.TRIGGER_SOFTWARE)
@@ -611,7 +611,7 @@ class MyVideoCapture:
             return _properties.get_property_info(self._grabber.device_property_map, name)
 
     @_translate_camera_errors
-    def available_output_formats(self) -> Tuple[str, ...]:
+    def list_available_output_formats(self) -> Tuple[str, ...]:
         """撮影を続けながら、現在の PixelFormat から read() が返せる画像の画素形式を調べる。
 
         Returns:
@@ -626,18 +626,18 @@ class MyVideoCapture:
             self._check_connected()
             return self._available_output_formats(_image.source_format(self._grabber.device_property_map))
 
-    def _available_output_formats(self, source: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
+    def _available_output_formats(self, source_format: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
         """カメラが送信する画像から read() が返せる画素形式を求める。
 
         Args:
-            source: カメラが IC4 へ送信する画像の画素形式。IC4 が識別できない場合は None。
+            source_format: カメラが IC4 へ送信する画像の画素形式。IC4 が識別できない場合は None。
 
         Returns:
             read() が返せる画素形式名のタプル。カメラが送信する画素形式が不明なら、
             シンクが設定されている場合は現在の出力形式のみ、シンクがなければ空のタプル。
         """
         current = self._output_format if self._sink is not None else None
-        return _image.available_output_formats(source, current)
+        return _image.list_available_output_formats(source_format, current)
 
     @_translate_camera_errors
     def set_output_format(self, pixel_format: str) -> None:
@@ -645,12 +645,12 @@ class MyVideoCapture:
 
         OpenCV 向けの既定は BGR8。モノクロの階調を Mono16 で取得する場合や、
         Bayer 配列を利用側で処理する場合に切り替える。
-        available_output_formats() で選べる形式に限り設定できる。
+        list_available_output_formats() で選べる形式に限り設定できる。
         同じ出力形式のシンクをすでに使用中ならそのまま撮影を続ける。
         SDK のエラーで開始できなければ、接続状態に応じて元の出力形式での再開を試みる。
 
         Args:
-            pixel_format: available_output_formats() に含まれる形式名。
+            pixel_format: list_available_output_formats() に含まれる形式名。
 
         Raises:
             ValueError: カメラが現在送信している画素形式から変換できない形式を指定した場合。
@@ -664,14 +664,14 @@ class MyVideoCapture:
             available = self._available_output_formats(_image.source_format(self._grabber.device_property_map))
             if pixel_format not in available:
                 raise ValueError(f"現在の入力で選べる出力形式は {', '.join(available)} です。")
-            requested = ic4.PixelFormat[pixel_format]
-            if requested == self._output_format and self._sink is not None:
+            requested_output_format = ic4.PixelFormat[pixel_format]
+            if requested_output_format == self._output_format and self._sink is not None:
                 return
             if self._grabber.is_streaming:
                 self._grabber.stream_stop()
             self._sink = None
             try:
-                self._start_stream(requested)
+                self._start_stream(requested_output_format)
             except ic4.IC4Exception:
                 if self.is_connected:
                     try:
@@ -700,30 +700,30 @@ class MyVideoCapture:
             CameraError: デバイスへのアクセスやストリームの再開などに失敗した場合。
         """
         axes = {ic4.PropId.REVERSE_X: horizontal, ic4.PropId.REVERSE_Y: vertical}
-        requested = {axis: value for axis, value in axes.items() if value is not None}
-        if not all(isinstance(value, bool) for value in requested.values()):
+        requested_flips = {axis: value for axis, value in axes.items() if value is not None}
+        if not all(isinstance(value, bool) for value in requested_flips.values()):
             raise TypeError("反転設定には bool または None を指定してください。")
-        if not requested:
+        if not requested_flips:
             return
 
         with self._camera_setting_change("反転設定", restart_stream=True):
-            self._apply_flip(requested)
+            self._apply_flip(requested_flips)
 
-    def _apply_flip(self, requested: Dict[str, bool]) -> None:
+    def _apply_flip(self, requested_flips: Dict[str, bool]) -> None:
         """カメラ側で可能な反転を適用し、画像取得時に反転する軸を更新する。
 
         カメラ側の機能で反転できない場合に備え、反転が必要な NumPy 配列の軸を
         _software_flip_axes に保持する。配列の変換時にこの情報を使う。
 
         Args:
-            requested: ReverseX（左右）と ReverseY（上下）のうち、変更する軸と反転の有無。
+            requested_flips: ReverseX（左右）と ReverseY（上下）のうち、変更する軸と反転の有無。
                 指定しなかった軸は現在の設定を維持する。
 
         Raises:
             ic4.IC4Exception: 反転プロパティの設定などに失敗した場合。
         """
         self._software_flip_axes = _properties.apply_flip(
-            self._grabber.device_property_map, self._software_flip_axes, requested
+            self._grabber.device_property_map, self._software_flip_axes, requested_flips
         )
 
     def show_property_dialog(self, *, blocking: bool = True) -> None:
@@ -784,9 +784,9 @@ class MyVideoCapture:
                         self._close_device()
                     elif dialog_closed and self.is_connected:
                         try:
-                            if self._update_trigger_mode():
+                            if self._refresh_trigger_mode():
                                 self._start_stream()
-                            self._remember_camera_state()
+                            self._save_reconnect_state()
                         except ic4.IC4Exception:
                             if self.is_connected:
                                 raise
@@ -948,10 +948,10 @@ class MyVideoCapture:
             change_succeeded = False
             try:
                 yield
-                if setting in (ic4.PropId.TRIGGER_MODE, ic4.PropId.TRIGGER_SOURCE) and self._update_trigger_mode():
+                if setting in (ic4.PropId.TRIGGER_MODE, ic4.PropId.TRIGGER_SOURCE) and self._refresh_trigger_mode():
                     restart_stream = True
                 if not save_after_restart:
-                    self._remember_camera_state()
+                    self._save_reconnect_state()
                 change_succeeded = True
             finally:
                 if restart_stream:
@@ -969,9 +969,9 @@ class MyVideoCapture:
             if restart_stream and self._sink is None:
                 raise CameraConnectionError(f"{setting}の変更後にカメラとの接続が切断されました。")
             if save_after_restart:
-                self._remember_camera_state()
+                self._save_reconnect_state()
 
-    def _start_stream(self, requested: Optional[ic4.PixelFormat] = None) -> None:
+    def _start_stream(self, requested_output_format: Optional[ic4.PixelFormat] = None) -> None:
         """指定形式で撮影を開始し、新しいシンクを画像取得側に通知する。
 
         受信する画素形式と Mono8 から BGR8 への変換要否の判定は _stream.setup_stream() が行う。
@@ -979,12 +979,12 @@ class MyVideoCapture:
         notify_all() で待機中の read() に通知する。
 
         Args:
-            requested: read() が返す画像の画素形式。None の場合は現在の要求形式で再開する。
+            requested_output_format: read() が返す画像の画素形式。None の場合は現在の要求形式で再開する。
 
         Raises:
             ic4.IC4Exception: ストリームの開始に失敗した場合。
         """
-        output_format = self._output_format if requested is None else requested
+        output_format = self._output_format if requested_output_format is None else requested_output_format
         sink, expand_mono8_to_bgr8 = _stream.setup_stream(self._grabber, output_format, self._software_trigger)
         with self._stream_changed:
             self._expand_mono8_to_bgr8 = expand_mono8_to_bgr8
@@ -1027,13 +1027,13 @@ class MyVideoCapture:
             try:
                 Thread(target=self._wait_for_reconnect, args=(ref(self), reconnect_event), daemon=True).start()
             except RuntimeError as error:
-                # 解放後の load_properties() でも、次回は通知と待機を登録し直せるようにする。
+                # 解放後の load_config() でも、次回は通知と待機を登録し直せるようにする。
                 self._grabber.event_remove_device_lost(self._device_lost_token)
                 self._device_lost_token = None
                 raise CameraError(str(error)) from error
             self._reconnect_event = reconnect_event
 
-    def _remember_camera_state(self) -> None:
+    def _save_reconnect_state(self) -> None:
         """自動再接続が有効な場合に復元用のカメラの識別情報と撮影設定を更新する。
 
         同じ機種の別個体に設定を適用しないよう、一意名とカメラの識別情報・撮影設定を含む
@@ -1128,7 +1128,7 @@ class MyVideoCapture:
             self._grabber.device_open_from_state(state)
             if self._grabber.device_info.unique_name != device_name:
                 return False
-            self._start_after_open()
+            self._start_capture_after_open()
             return True
         finally:
             if self._sink is None:
