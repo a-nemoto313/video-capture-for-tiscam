@@ -252,8 +252,7 @@ class MyVideoCapture:
     def save_properties(self, file_path: _Path) -> None:
         """デバイス状態と画像の向きを同じ JSON に保存する。
 
-        通常は rotation に 0 または 180 を保存する。片軸だけの反転は回転角で
-        表現できないため、flip に左右・上下の順で真偽値を保存する。
+        flip に左右・上下の順で反転の有無を保存する。
 
         Args:
             file_path: 保存先のパス。
@@ -459,8 +458,7 @@ class MyVideoCapture:
     def set_flip(self, *, horizontal: Optional[bool] = None, vertical: Optional[bool] = None) -> None:
         """撮影を一時停止して反転を設定し、カメラが対応しない軸は取得時に反転する。
 
-        鏡像の補正など、左右・上下を個別に変更するときに使う。
-        カメラの取り付け方向を 0 度または 180 度に合わせるには set_rotation() を使う。
+        左右・上下の両方を True にすると画像が 180 度回転する。
 
         Args:
             horizontal: 左右反転の有効・無効。None なら現在値を保持する。
@@ -481,18 +479,6 @@ class MyVideoCapture:
 
         with self._camera_setting_change("反転設定", restart_stream=True):
             self._apply_flip(requested)
-
-    def set_rotation(self, rotation: int) -> None:
-        """カメラの取り付け方向に合わせて画像を回転する。
-
-        Args:
-            rotation: 回転角（度）。0 で両軸の反転を解除し、180 で両軸を反転する。
-
-        Raises:
-            ValueError: 回転角が整数の 0 または 180 以外の場合。
-        """
-        _config.validate_rotation(rotation)
-        self.set_flip(horizontal=rotation == 180, vertical=rotation == 180)
 
     def _apply_flip(self, requested: Dict[str, bool]) -> None:
         self._software_flip_axes = _properties.apply_flip(

@@ -192,8 +192,7 @@ print(gain["value"], gain["auto"])
 - 既定では撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
 - その他のプロパティはカメラが公開する名前、単位、範囲、列挙型の選択肢に従います。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。
 - `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
-- `cap.set_flip(horizontal=True, vertical=True)` で撮影を一時停止し、左右・上下の反転を設定して再開します。180 度回して設置する場合は両方を有効にします。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。片軸の反転も設定ファイルに保存できます。
-- `cap.set_rotation(180)` は左右・上下を反転し、`cap.set_rotation(0)` は両方を解除します。
+- `cap.set_flip(horizontal=True, vertical=True)` で左右・上下を反転して画像を 180 度回転します。`cap.set_flip(horizontal=False, vertical=False)` で両方を解除します。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。変更時は撮影を一時停止し、設定後に再開します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。
 - プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `RuntimeError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
 - `cap.get_property_info(name)` は、現在値 `value`、型 `type`、範囲 `minimum`・`maximum`、刻み幅 `increment`、列挙型の選択肢 `choices`、現在書き込めないことを示す `read_only` を持つ辞書を返します。該当しない値や範囲は `None` です。
 
@@ -205,7 +204,7 @@ print(gain["value"], gain["auto"])
 
 カメラが設定を拒否した場合は、露光時間やゲインを含むすべての項目で `CameraError` が発生します。
 
-画像の向きは `set_rotation(0)` または `set_rotation(180)` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
+画像の向きは `set_flip()` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
 
 `get_property_info()` の `type` は数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `CameraError` が発生する場合があります。
 
@@ -230,7 +229,7 @@ print(gain["value"], gain["auto"])
 
 ### 設定ファイル
 
-`cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と画像の向きを 1 つの JSON に保存します。納品時には `rotation` を整数の `0` または `180` に編集できます。片軸だけを反転した場合は `flip` に左右・上下の順で真偽値を保存します。
+`cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と反転設定 `flip` を 1 つの JSON に保存します。`ic4_state` を含む設定ファイルでは `flip` が必須です。左右・上下の順に真偽値を指定します。反転なしは `"flip": [false, false]`、左右反転は `"flip": [true, false]`、180 度回転は `"flip": [true, true]` です。
 
 対応機種では `OffsetAutoCenter` も保存します。`On` なら復元時の解像度に合わせて撮影範囲を中央に配置し、`Off` なら手動で設定した `OffsetX` と `OffsetY` を復元します。これらの項目を含まない既存の JSON から保存時の位置は復元できないため、必要な位置に設定してから保存し直してください。
 
