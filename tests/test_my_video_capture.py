@@ -144,7 +144,7 @@ class MyVideoCaptureTest(unittest.TestCase):
     def test_reload_trigger_without_source(self, trigger_sink):
         with TemporaryDirectory() as folder, MyVideoCapture() as camera:
             path = Path(folder) / "camera.json"
-            path.write_text(json.dumps({"ic4_state": "YQ==", "rotation": 0}))
+            path.write_text(json.dumps({"ic4_state": "YQ==", "flip": [False, False]}))
             self.properties.get_value_str.side_effect = [
                 "On", ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"),
             ]
@@ -586,7 +586,7 @@ class MyVideoCaptureTest(unittest.TestCase):
                     self._add_auto("OffsetAutoCenter", mode)
                     camera.save_properties(path)
                     config = json.loads(path.read_bytes())
-                    self.assertEqual(set(config), {"ic4_state", "rotation"})
+                    self.assertEqual(set(config), {"ic4_state", "flip"})
                     expected = {**state, "properties": {**state["properties"], "OffsetAutoCenter": mode, **manual}}
                     saved = base64.b64decode(config["ic4_state"])
                     self.assertEqual(json.loads(saved), expected)
@@ -633,25 +633,37 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
-    def test_rotation_config_restores_software_axes(self):
+    def test_flip_config_restores_software_axes(self):
         self.properties.get_value_bool.side_effect = ic4.IC4Exception(
             ic4.ErrorCode.GenICamFeatureNotFound, "reverse"
         )
         self.grabber.device_save_state.return_value = bytearray(b"device state")
         self.snap_sink.side_effect = lambda **kwargs: Mock()
-        camera = MyVideoCapture()
-        camera.set_rotation(180)
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
             path = Path(folder) / "camera.json"
-            camera.save_properties(path)
-            config = json.loads(path.read_bytes())
-            self.assertEqual(config["rotation"], 180)
-            other = MyVideoCapture(path)
-            self.assertEqual(other._software_flip_axes, (0, 1))
-            config["rotation"] = 0
-            path.write_text(json.dumps(config), encoding="utf8")
-            other.load_properties(path)
-            self.assertEqual(other._software_flip_axes, ())
+            for horizontal, vertical, axes in (
+                (True, True, (0, 1)), (True, False, (1,)), (False, True, (0,)), (False, False, ()),
+            ):
+                with self.subTest(horizontal=horizontal, vertical=vertical):
+                    camera.set_flip(horizontal=horizontal, vertical=vertical)
+                    camera.save_properties(path)
+                    config = json.loads(path.read_bytes())
+                    self.assertEqual(config["flip"], [horizontal, vertical])
+                    with MyVideoCapture(path) as other:
+                        self.assertEqual(other._software_flip_axes, axes)
+                        other.set_flip(horizontal=not horizontal, vertical=not vertical)
+                        other.load_properties(path)
+                        self.assertEqual(other._software_flip_axes, axes)
+
+    def test_invalid_flip_config_keeps_stream_running(self):
+        with TemporaryDirectory() as folder, MyVideoCapture() as camera:
+            path = Path(folder) / "camera.json"
+            for settings in ({"rotation": 180}, {"flip": True}, {"flip": [False]}, {"flip": [0, 1]}):
+                path.write_text(json.dumps({"ic4_state": "YQ==", **settings}), encoding="utf8")
+                with self.subTest(settings=settings), self.assertRaises(CameraError):
+                    camera.load_properties(path)
+            self.grabber.stream_stop.assert_not_called()
+            self.grabber.device_close.assert_not_called()
 
     def test_nonblocking_dialog_keeps_reading_and_remembers_changes(self):
         entered, dismissed, saved = Event(), Event(), Event()

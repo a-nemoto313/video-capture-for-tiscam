@@ -3,7 +3,7 @@ import json
 from os import PathLike
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import imagingcontrol4 as ic4
 
@@ -12,12 +12,6 @@ from . import _properties
 
 _Path = Union[str, PathLike]
 _Config = Optional[Tuple[bytearray, Optional[Tuple[bool, bool]]]]
-
-
-def validate_rotation(rotation: int) -> None:
-    """設定ファイルと API で使用できる回転角を確認する。"""
-    if type(rotation) is not int or rotation not in (0, 180):
-        raise ValueError("rotation には 0 または 180 を指定してください。")
 
 
 def _capture_state(devices: Any) -> bytearray:
@@ -61,14 +55,9 @@ def read_config(path: Path) -> _Config:
         if "ic4_state" not in config:
             return None
         state = bytearray(base64.b64decode(config["ic4_state"], validate=True))
-        if "rotation" in config:
-            rotation = config["rotation"]
-            validate_rotation(rotation)
-            flips = [rotation == 180] * 2
-        else:
-            flips = config.get("flip", [])
-            if not isinstance(flips, list) or len(flips) != 2 or not all(type(v) is bool for v in flips):
-                raise ValueError("回転角または 2 軸の反転設定が必要です。")
+        flips = config.get("flip")
+        if not isinstance(flips, list) or len(flips) != 2 or not all(type(v) is bool for v in flips):
+            raise ValueError("flip には左右・上下の順で 2 つの真偽値を指定してください。")
     except (ValueError, TypeError) as error:
         raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
     return state, (flips[0], flips[1])
@@ -93,11 +82,7 @@ def save_device_state(grabber: ic4.Grabber) -> bytearray:
 
 def save_config(file_path: _Path, state: bytearray, flips: Tuple[bool, bool]) -> None:
     """デバイス状態と画像の向きを一時ファイル経由で保存する。"""
-    config: Dict[str, Any] = {"ic4_state": base64.b64encode(state).decode("ascii")}
-    if flips[0] == flips[1]:
-        config["rotation"] = 180 if flips[0] else 0
-    else:
-        config["flip"] = flips
+    config = {"ic4_state": base64.b64encode(state).decode("ascii"), "flip": flips}
     path = Path(file_path).resolve()
     temp = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     temporary_path = Path(temp.name)
