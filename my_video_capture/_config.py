@@ -7,6 +7,8 @@ from typing import Any, Dict, Optional, Tuple, Union
 
 import imagingcontrol4 as ic4
 
+from . import _properties
+
 
 _Path = Union[str, PathLike]
 _Config = Optional[Tuple[bytearray, Optional[Tuple[bool, bool]]]]
@@ -70,6 +72,23 @@ def read_config(path: Path) -> _Config:
     except (ValueError, TypeError) as error:
         raise ic4.IC4Exception(ic4.ErrorCode.InvalidParamVal, f"設定を読み込めません。{path}: {error}") from error
     return state, (flips[0], flips[1])
+
+
+def save_device_state(grabber: ic4.Grabber) -> bytearray:
+    """IC4 が保存しないことのある撮影範囲の位置をデバイス状態に補う。"""
+    state = grabber.device_save_state()
+    offsets = _properties.get_offsets_for_state(grabber.device_property_map)
+    if not offsets:
+        return state
+    # IC4 のバッファが既知の JSON 形式でない場合は元のまま復元に使う。
+    try:
+        data = json.loads(state)
+    except ValueError:
+        return state
+    if not isinstance(data, dict) or not isinstance(data.get("properties"), dict):
+        return state
+    data["properties"].update(offsets)
+    return bytearray(json.dumps(data), "utf-8")
 
 
 def save_config(file_path: _Path, state: bytearray, flips: Tuple[bool, bool]) -> None:

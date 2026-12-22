@@ -236,7 +236,7 @@ class MyVideoCapture:
         """
         with self._lock:
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
-            _config.save_config(file_path, self._grabber.device_save_state(), flips)
+            _config.save_config(file_path, _config.save_device_state(self._grabber), flips)
 
     def _open_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。"""
@@ -275,7 +275,7 @@ class MyVideoCapture:
             self._check_dialog_closed()
             config = _config.read_config(config_path)
             self._register_disconnect_callback()
-            previous_state = self._grabber.device_save_state() if self._grabber.is_device_valid else None
+            previous_state = _config.save_device_state(self._grabber) if self._grabber.is_device_valid else None
             previous_axes = self._software_flip_axes
             previous_trigger = self._software_trigger
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
@@ -328,77 +328,42 @@ class MyVideoCapture:
                 raise ConnectionError("カメラが撮影中ではありません。")
             self._grabber.device_property_map.execute_command(ic4.PropId.TRIGGER_SOFTWARE)
 
-    def set_exposure_ms(self, exposure_ms: float, *, restart_stream: bool = False) -> None:
-        """手動露光に切り替える。
+    def set_property(
+        self, name: str, value: Union[int, float, bool, str], *, restart_stream: bool = False
+    ) -> None:
+        """入力を検証し、指定項目の自動調整が有効なら解除してから値を設定する。
 
         Args:
-            exposure_ms: 露光時間（ミリ秒）。
-            restart_stream: True なら撮影を停止して露光を設定する。次の read() で
-                変更前のストリームの画像を受け取りたくない場合に使う。既定は撮影を継続する。
+            name: プロパティ名。旧型カメラでも露光時間には ExposureTime を指定できる。
+            value: ExposureTime はマイクロ秒（µs）、その他はカメラの単位で指定する値。
+                数値は int または float、真偽値は bool、文字列と列挙型の選択肢は str で指定する。
+                IC4 が真偽値に対応付けられる列挙型には bool、PixelFormat には数値コードも指定できる。
+            restart_stream: True なら撮影を停止してから設定し、新しいストリームで再開する。
+                既定は撮影を継続する。
 
         Raises:
-            ValueError: 露光時間が設定範囲外の場合。
-            RuntimeError: カメラが露光設定の変更を受け付けなかった場合や設定画面が開いている場合。
-            ConnectionError: 露光変更後にカメラとの接続が失われた場合。
-            ic4.IC4Exception: ストリームの停止、再開、再接続用の状態保存に失敗した場合。
-        """
-        with self._manual_setting_change("露光時間", restart_stream=restart_stream) as properties:
-            _properties.set_exposure_ms(properties, exposure_ms)
-
-    def set_gain(self, gain: float, *, restart_stream: bool = False) -> None:
-        """自動ゲインを解除して手動ゲインを設定する。
-
-        Args:
-            gain: カメラの Gain プロパティが使用する単位で指定するゲイン値。
-            restart_stream: True なら撮影を停止してゲインを設定する。次の read() で
-                変更前のストリームの画像を受け取りたくない場合に使う。既定は撮影を継続する。
-
-        Raises:
-            ValueError: ゲインが設定範囲外の場合や、整数型のゲインに小数を指定した場合。
-            RuntimeError: カメラがゲイン設定の変更を受け付けなかった場合や設定画面が開いている場合。
-            ConnectionError: ゲイン変更後にカメラとの接続が失われた場合。
-            ic4.IC4Exception: ストリームの停止、再開、再接続用の状態保存に失敗した場合。
-        """
-        with self._manual_setting_change("ゲイン", restart_stream=restart_stream) as properties:
-            _properties.set_gain(properties, gain)
-
-    def set_property(self, name: str, value: Union[int, float, bool, str]) -> None:
-        """撮影を続けたまま、指定したデバイスプロパティに値を書き込む。
-
-        Args:
-            name: カメラが公開するプロパティ名。
-            value: カメラの単位で指定する値。列挙型では選択肢名を指定できる。
-
-        Raises:
+            ValueError: 範囲、刻み幅、整数値、選択肢、文字列長などの制約に合わない場合。
             RuntimeError: カメラの設定画面が開いている場合。
-            TypeError: IC4 が対応していない型の値を渡した場合。
-            ic4.IC4Exception: 書き込みや再接続用の状態保存に失敗した場合。
+            TypeError: 指定した値の型がプロパティに合わない場合。
+            ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
+            ic4.IC4Exception: プロパティの取得・設定、撮影の停止・再開、状態保存に失敗した場合。
         """
-        with self._camera_setting_change(name, restart_stream=False):
-            self._grabber.device_property_map.set_value(name, value)
+        with self._camera_setting_change(name, restart_stream=restart_stream):
+            _properties.set_property(self._grabber.device_property_map, name, value)
 
     def get_property_info(self, name: str) -> Dict[str, Any]:
         """デバイスプロパティの値と設定条件を取得する。
 
         Args:
-            name: カメラが公開するプロパティ名。
+            name: プロパティ名。旧型カメラでも露光時間には ExposureTime を指定できる。
 
         Returns:
             型、現在値、書き込み制限、数値の範囲と刻み幅、列挙型の選択肢を持つ辞書。
-            該当しない範囲や選択肢は None。
+            該当しない範囲や選択肢は None。ExposureTime の数値はすべてマイクロ秒（µs）。
+            自動調整との対応が定義された項目は auto に現在の状態を返す。未対応なら None。
         """
         with self._lock:
             return _properties.get_property_info(self._grabber.device_property_map, name)
-
-    def get_exposure_ms(self) -> Dict[str, Any]:
-        """露光時間、範囲、刻み幅をミリ秒で返し、自動露光の状態を含める。"""
-        with self._lock:
-            return _properties.get_exposure_ms(self._grabber.device_property_map)
-
-    def get_gain(self) -> Dict[str, Any]:
-        """ゲインの型、値、範囲、刻み幅と自動ゲインの状態を返す。"""
-        with self._lock:
-            return _properties.get_gain(self._grabber.device_property_map)
 
     def available_output_formats(self) -> Tuple[str, ...]:
         """撮影を続けながら、現在の入力で選べる出力形式を調べる。
@@ -628,15 +593,6 @@ class MyVideoCapture:
         return None
 
     @contextmanager
-    def _manual_setting_change(self, label: str, *, restart_stream: bool) -> Iterator[ic4.PropertyMap]:
-        """露光・ゲインのプロパティ取得と設定で発生した SDK 例外だけを変換する。"""
-        with self._camera_setting_change(label, restart_stream=restart_stream):
-            try:
-                yield self._grabber.device_property_map
-            except ic4.IC4Exception as error:
-                raise RuntimeError(f"{label}を設定できませんでした。{error.message}") from error
-
-    @contextmanager
     def _camera_setting_change(self, label: str, *, restart_stream: bool) -> Iterator[None]:
         """設定変更中の排他制御と撮影の再開、再接続用の状態保存を行う。"""
         with self._lock:
@@ -696,7 +652,7 @@ class MyVideoCapture:
         """再接続時に復元する設定と対象の個体を記録する。"""
         if self._auto_reconnect:
             device_name = self._grabber.device_info.unique_name
-            self._reconnect_state = (device_name, self._grabber.device_save_state())
+            self._reconnect_state = (device_name, _config.save_device_state(self._grabber))
 
     @staticmethod
     def _wait_for_reconnect(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:
