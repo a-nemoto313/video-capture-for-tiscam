@@ -168,7 +168,7 @@ print(gain["value"], gain["auto"])
 
 - `ExposureTime` は設定・取得ともに **マイクロ秒（µs）** です。現在値、最小値、最大値、刻み幅はすべて同じ単位です。DirectShow の `Exposure` が秒単位の機種でも、`ExposureTime` を指定すると自動で換算します。
 - `set_exposure_ms()`、`get_exposure_ms()`、`set_gain()`、`get_gain()` は廃止しました。以前の露光設定値は 1000 倍して指定してください。取得した露光時間を ms で使う場合は `exposure["value"] / 1000` で換算できます。
-- `Gain` の単位はカメラに従います。dB の機種では `6.0` は 6 dB です。整数型の機種では整数値を指定します。
+- `Gain` は、dB などカメラが公開する単位で指定します。
 - 既定では撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
 - その他のプロパティはカメラが公開する名前、単位、範囲、列挙型の選択肢に従います。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。
 - `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
@@ -176,6 +176,14 @@ print(gain["value"], gain["auto"])
 - `cap.set_rotation(180)` は左右・上下を反転し、`cap.set_rotation(0)` は両方を解除します。
 - プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `RuntimeError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
 - `cap.get_property_info(name)` は、現在値 `value`、型 `type`、範囲 `minimum`・`maximum`、刻み幅 `increment`、列挙型の選択肢 `choices`、現在書き込めないことを示す `read_only` を持つ辞書を返します。該当しない値や範囲は `None` です。
+
+`set_property()` で値の型が合わない場合は `TypeError`、範囲・刻み幅・選択肢・文字列長などの制約に合わない場合は `ValueError` が発生します。
+
+数値には `int` または `float` を指定します。整数型の項目には、整数を表す `float` も指定できます。整数でない値を指定すると、丸めずに `ValueError` が発生します。数値の文字列や真偽値は数値として扱いません。
+
+真偽値には `True` または `False`、列挙型には利用可能な選択肢名または表示名を指定します。`PixelFormat` は数値コードでも指定できます。
+
+IC4 が設定を拒否した場合は、露光時間やゲインを含むすべての項目で `ic4.IC4Exception` がそのまま呼び出し元に伝わります。
 
 画像の向きは `set_rotation(0)` または `set_rotation(180)` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
 

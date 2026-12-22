@@ -1,4 +1,5 @@
 import logging
+from math import isclose
 from typing import Any, Dict, Optional, Tuple, Union
 
 import imagingcontrol4 as ic4
@@ -110,6 +111,79 @@ def _find_auto_property(
     return None
 
 
+def _numeric_value(
+    prop: Union[ic4.PropFloat, ic4.PropInteger],
+    name: str,
+    value: Union[int, float, bool, str],
+    scale: float = 1,
+) -> Union[int, float]:
+    """暗黙の丸めを防ぎ、カメラの単位で書き込める数値を返す。"""
+    label = {ic4.PropId.EXPOSURE_TIME: "露光時間", ic4.PropId.GAIN: "ゲイン"}.get(name, name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{label}には数値を指定してください。")
+    minimum, maximum = prop.minimum, prop.maximum
+    if not minimum * scale <= value <= maximum * scale:
+        bounds = f"{minimum * scale:g}～{maximum * scale:g}"
+        unit = " µs" if name == ic4.PropId.EXPOSURE_TIME else ""
+        raise ValueError(f"{label}は {bounds}{unit} で指定してください。")
+
+    native: Union[int, float]
+    if isinstance(prop, ic4.PropInteger):
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"{label}は整数で指定してください。")
+        native = int(value)
+    else:
+        native = value / scale
+
+    mode = prop.increment_mode
+    if mode == ic4.PropertyIncrementMode.VALUE_SET and native not in prop.valid_value_set:
+        raise ValueError(f"{label}にはカメラが許可する値を指定してください。")
+    if mode == ic4.PropertyIncrementMode.INCREMENT:
+        step = prop.increment
+        if isinstance(prop, ic4.PropInteger):
+            aligned = (native - minimum) % step == 0
+        else:
+            # Gamma などで最小値や読み戻し値が単精度に丸められる。
+            steps = (native - minimum) / step
+            nearest = minimum + round(steps) * step
+            aligned = isclose(native, nearest, rel_tol=1e-7, abs_tol=step * 1e-6)
+        if not aligned:
+            raise ValueError(f"{label}は {minimum * scale:g} から {step * scale:g} 刻みで指定してください。")
+    return native
+
+
+def _validate_property_value(
+    prop: ic4.Property, name: str, value: Union[int, float, bool, str]
+) -> None:
+    """IC4 に渡す前に数値以外の型と選択肢を確認する。"""
+    if isinstance(prop, ic4.PropBoolean):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name}には bool を指定してください。")
+    elif isinstance(prop, ic4.PropString):
+        if not isinstance(value, str):
+            raise TypeError(f"{name}には文字列を指定してください。")
+        if len(value) > prop.max_length:
+            raise ValueError(f"{name}は {prop.max_length} 文字以内で指定してください。")
+    elif isinstance(prop, ic4.PropEnumeration):
+        # IC4 は PixelFormat に限り数値コードも受け付ける。
+        code = name == ic4.PropId.PIXEL_FORMAT and isinstance(value, int) and not isinstance(value, bool)
+        if not isinstance(value, str) and not code:
+            raise TypeError(f"{name}には選択肢名を指定してください。")
+        entries = [entry for entry in prop.entries if entry.is_available]
+        for entry in entries:
+            if code and value == entry.value:
+                return
+            if not code and value in (entry.name, entry.display_name):
+                return
+        choices = ", ".join(entry.name for entry in entries)
+        raise ValueError(f"{name}は利用可能な選択肢（{choices}）から指定してください。")
+    elif isinstance(prop, ic4.PropCommand):
+        if not isinstance(value, (int, str)):
+            raise TypeError(f"{name}にはコマンドの実行値を指定してください。")
+        if value not in (1, "1", "True", "execute", "once"):
+            raise ValueError(f"{name}を実行するには True を指定してください。")
+
+
 def set_property(
     properties: ic4.PropertyMap, name: str, value: Union[int, float, bool, str]
 ) -> None:
@@ -124,23 +198,16 @@ def set_property(
             previous_auto = current
 
     try:
-        if name not in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
-            properties.set_value(name, value)
+        if name in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
+            manual, scale = _find_manual_property(properties, name)
+            manual.value = _numeric_value(manual, name, value, scale)
             return
-        prop, native_scale = _find_manual_property(properties, name)
-        label = "露光時間" if name == ic4.PropId.EXPOSURE_TIME else "ゲイン"
-        minimum, maximum = prop.minimum, prop.maximum
-        native_value = float(value) / native_scale
-        if not minimum <= native_value <= maximum:
-            bounds = f"{minimum * native_scale:g}～{maximum * native_scale:g}"
-            unit = " µs" if name == ic4.PropId.EXPOSURE_TIME else ""
-            raise ValueError(f"{label}は {bounds}{unit} で指定してください。")
-        if isinstance(prop, ic4.PropInteger):
-            integer_value = int(native_value)
-            if integer_value != native_value:
-                raise ValueError(f"{label}は整数で指定してください。")
-            native_value = integer_value
-        prop.value = native_value
+        prop = properties.find(name)
+        if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
+            value = _numeric_value(prop, name, value)
+        else:
+            _validate_property_value(prop, name, value)
+        properties.set_value(name, value)
     except (ValueError, TypeError, OverflowError, ic4.IC4Exception):
         if auto is not None and previous_auto is not None:
             properties.set_value(auto.name, previous_auto)

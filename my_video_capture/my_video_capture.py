@@ -336,25 +336,20 @@ class MyVideoCapture:
         Args:
             name: プロパティ名。旧型カメラでも露光時間には ExposureTime を指定できる。
             value: ExposureTime はマイクロ秒（µs）、その他はカメラの単位で指定する値。
-                列挙型では選択肢名を指定できる。
+                数値は int または float、真偽値は bool、文字列と列挙型の選択肢は str で指定する。
+                PixelFormat は数値コードも指定できる。
             restart_stream: True なら撮影を停止してから設定し、新しいストリームで再開する。
                 既定は撮影を継続する。
 
         Raises:
-            ValueError: 露光時間やゲインが範囲外の場合や、整数型のゲインに小数を指定した場合。
-            RuntimeError: 設定画面が開いている場合や、カメラが露光時間やゲインの変更を拒否した場合。
-            TypeError: IC4 が対応していない型の値を渡した場合。
+            ValueError: 範囲、刻み幅、整数値、選択肢、文字列長などの制約に合わない場合。
+            RuntimeError: カメラの設定画面が開いている場合。
+            TypeError: 指定した値の型がプロパティに合わない場合。
             ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
-            ic4.IC4Exception: その他のプロパティの書き込み、撮影の停止・再開、状態保存に失敗した場合。
+            ic4.IC4Exception: プロパティの取得・設定、撮影の停止・再開、状態保存に失敗した場合。
         """
         with self._camera_setting_change(name, restart_stream=restart_stream):
-            try:
-                _properties.set_property(self._grabber.device_property_map, name, value)
-            except ic4.IC4Exception as error:
-                if name not in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
-                    raise
-                label = "露光時間" if name == ic4.PropId.EXPOSURE_TIME else "ゲイン"
-                raise RuntimeError(f"{label}を設定できませんでした。{error.message}") from error
+            _properties.set_property(self._grabber.device_property_map, name, value)
 
     def get_property_info(self, name: str) -> Dict[str, Any]:
         """デバイスプロパティの値と設定条件を取得する。
