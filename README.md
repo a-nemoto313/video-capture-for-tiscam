@@ -58,7 +58,7 @@ finally:
 
 設定ファイルを省略すると、IC4 が最初に検出したカメラを開きます。既定の取得画像は BGR の `uint8` 配列で、`cap.width` と `cap.height` で解像度を確認できます。外部トリガーを使う場合も、`read(timeout_ms=...)` は指定時間内に画像が届かなければ `(False, None)` を返します。
 
-`cap.available_output_formats()` は、接続したカメラの現在の入力形式と IC4 の変換能力から、NumPy 配列で取得できる出力形式名を返します。撮影中に一覧を確認できます。たとえば一覧に `"Mono16"` があれば、`cap.set_output_format("Mono16")` で、以降の `read()` は2次元の `uint16` 配列を返します。`"Mono8"` は2次元の `uint8`、`"BGR8"` は既定の3チャンネルに戻します。形式を変更すると撮影を再開します。モノクロ入力から BGR8 へ直接変換できず、Mono8 が利用できる場合は、Mono8 の輝度値を B・G・R に複製します。出力形式はインスタンス単位の設定です。
+`cap.list_available_output_formats()` は、接続したカメラの現在の入力形式と IC4 の変換能力から、NumPy 配列で取得できる出力形式名を返します。撮影中に一覧を確認できます。たとえば一覧に `"Mono16"` があれば、`cap.set_output_format("Mono16")` で、以降の `read()` は2次元の `uint16` 配列を返します。`"Mono8"` は2次元の `uint8`、`"BGR8"` は既定の3チャンネルに戻します。形式を変更すると撮影を再開します。モノクロ入力から BGR8 へ直接変換できず、Mono8 が利用できる場合は、Mono8 の輝度値を B・G・R に複製します。出力形式はインスタンス単位の設定です。
 
 初めて設定ファイルを作るときは、対象のカメラだけを接続して設定を保存します。
 
@@ -67,7 +67,7 @@ from my_video_capture import MyVideoCapture
 
 with MyVideoCapture() as cap:
     cap.show_property_dialog()
-    cap.save_properties("camera.json")
+    cap.save_config(config_file_path="camera.json")
 ```
 
 設定ファイルの指定にかかわらず、対象のカメラが見つからなければ `CameraConnectionError` になります。
@@ -86,7 +86,7 @@ OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるよう
 | --- | --- |
 | `CameraConfigError` | 設定ファイルの読み取り失敗、JSON・Base64・反転設定の形式不正 |
 | `CameraConnectionError` | 対象のカメラが見つからない、設定変更中に接続が失われた |
-| `CameraStateError` | 解放後の設定変更、設定画面の二重表示、ソフトウェアトリガーが無効な状態での `software_trigger()` |
+| `CameraStateError` | 解放後の設定変更、設定画面の二重表示、ソフトウェアトリガーが無効な状態での `fire_software_trigger()` |
 | `CameraError` | SDK の初期化失敗、カメラによる設定の拒否、設定の一部しか復元できなかった場合 |
 
 ```python
@@ -151,21 +151,21 @@ from my_video_capture import MyVideoCapture
 with MyVideoCapture("left.json") as left, MyVideoCapture("right.json") as right:
     cameras = (left, right)
     for cap in cameras:
-        cap.set_software_trigger(True)
+        cap.set_software_trigger_enabled(True)
     for cap in cameras:
-        cap.software_trigger()
+        cap.fire_software_trigger()
     results = [cap.read(timeout_ms=3000) for cap in cameras]
     if all(ok for ok, _ in results):
         left_frame, right_frame = (frame for _, frame in results)
     for cap in cameras:
-        cap.set_software_trigger(False)
+        cap.set_software_trigger_enabled(False)
 ```
 
-単体でも同じ手順です。`set_software_trigger()` は撮影を停止・再開します。連続撮影に戻すときは `set_software_trigger(False)` を呼びます。
+単体でも同じ手順です。`set_software_trigger_enabled()` は撮影を停止・再開します。連続撮影に戻すときは `set_software_trigger_enabled(False)` を呼びます。
 
 `set_property()` で `TriggerMode` や `TriggerSource` を変更した場合も、カメラの設定を読み直して受信方式を判定します。既定では受信方式が変わるときだけ撮影を停止・再開し、未取得の画像を破棄します。`restart_stream=True` を指定すると、設定前に撮影を停止し、変更後の受信方式で撮影を再開します。
 
-ソフトウェアトリガー待ちで保存した設定をコンストラクターや `load_properties()` で読み込むと、トリガー待ちが復元されます。`set_software_trigger(True)` は省略できます。画像はトリガーが届くまで取得できないので、先に `software_trigger()` を呼んでください。`TriggerSource` がない機種では、`TriggerMode` が On で `TriggerSoftware` があれば、外部入力と区別できないため同じ受信キューを使います。
+ソフトウェアトリガー待ちで保存した設定をコンストラクターや `load_config()` で読み込むと、トリガー待ちが復元されます。`set_software_trigger_enabled(True)` は省略できます。画像はトリガーが届くまで取得できないので、先に `fire_software_trigger()` を呼んでください。`TriggerSource` がない機種では、`TriggerMode` が On で `TriggerSoftware` があれば、外部入力と区別できないため同じ受信キューを使います。
 
 発行は順番に行うため、露光開始時刻にはずれがあります。厳密な同期には共通の外部トリガーを使ってください。タイムアウトは各 `read()` ごとに適用されます。次の発行前に全台の画像を回収してください。タイムアウト後に遅れて届く画像との混同を防ぐには、全台の `restart_stream()` でキューを作り直してから再試行します。
 
@@ -278,18 +278,18 @@ print(gain["value"], gain["auto"])
 
 ### 設定ファイル
 
-`cap.save_properties("camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と反転設定 `flip` を 1 つの JSON に保存します。`ic4_state` を含む設定ファイルでは `flip` が必須です。左右・上下の順に真偽値を指定します。反転なしは `"flip": [false, false]`、左右反転は `"flip": [true, false]`、180 度回転は `"flip": [true, true]` です。
+`cap.save_config(config_file_path="camera.json")` は IC4 のデバイス状態（Base64 の `ic4_state`）と反転設定 `flip` を 1 つの JSON に保存します。`ic4_state` を含む設定ファイルでは `flip` が必須です。左右・上下の順に真偽値を指定します。反転なしは `"flip": [false, false]`、左右反転は `"flip": [true, false]`、180 度回転は `"flip": [true, true]` です。
 
 対応機種では `OffsetAutoCenter` も保存します。`On` なら復元時の解像度に合わせて撮影範囲を中央に配置し、`Off` なら手動で設定した `OffsetX` と `OffsetY` を復元します。これらの項目を含まない既存の JSON から保存時の位置は復元できないため、必要な位置に設定してから保存し直してください。
 
-`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と IC4 のデバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能や形式不正の場合は `CameraConfigError`、記録されたカメラが見つからない場合は `CameraConnectionError` になります。`release()` 後も `load_properties()` でカメラを開き直せます。
+`MyVideoCapture(config_file_path="camera.json")` と `cap.load_config(config_file_path="camera.json")` はこの形式と IC4 のデバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能や形式不正の場合は `CameraConfigError`、記録されたカメラが見つからない場合は `CameraConnectionError` になります。`release()` 後も `load_config()` でカメラを開き直せます。
 
-`load_properties()` は、撮影を止める前に JSON や反転設定の形式を検証します。カメラを閉じた後に SDK が設定の読み取りに失敗した場合は、元の撮影状態への復元を試みます。復元にも失敗した場合は、復元時の例外を呼び出し元に伝えます。
+`load_config()` は、撮影を止める前に JSON や反転設定の形式を検証します。カメラを閉じた後に SDK が設定の読み取りに失敗した場合は、元の撮影状態への復元を試みます。復元にも失敗した場合は、復元時の例外を呼び出し元に伝えます。
 
 IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意してください。複数台が登録されたファイルは、起動時も再読み込み時も `CameraConfigError` になります。
 接続中のカメラの一意名と `devices` 内の `name` を照合し、一致するカメラが 1 台のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。
 
-読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_properties()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
+読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_config()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
 
 ## LICENSE
 Copyright (C) 2022, サイトー株式会社, all rights reserved.

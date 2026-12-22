@@ -36,7 +36,7 @@ _auto_names = {
 }
 
 
-def detect_software_trigger(props: ic4.PropertyMap) -> bool:
+def detect_software_trigger(properties: ic4.PropertyMap) -> bool:
     """現在のカメラ設定に対してトリガー用の受信キューが必要か判定する。
 
     TriggerMode が On かつ TriggerSource が Software の場合に有効と判定する。
@@ -44,7 +44,7 @@ def detect_software_trigger(props: ic4.PropertyMap) -> bool:
     存在すれば有効とする。必要な機能が未対応の場合は False を返す。
 
     Args:
-        props: 対象カメラの PropertyMap。
+        properties: 対象カメラの PropertyMap。
 
     Returns:
         トリガー用の受信キューを使う場合は True。
@@ -53,15 +53,15 @@ def detect_software_trigger(props: ic4.PropertyMap) -> bool:
         ic4.IC4Exception: 機能が存在しないか未実装である場合以外の SDK エラー。
     """
     try:
-        if props.get_value_str(ic4.PropId.TRIGGER_MODE) != "On":
+        if properties.get_value_str(ic4.PropId.TRIGGER_MODE) != "On":
             return False
         try:
-            return props.get_value_str(ic4.PropId.TRIGGER_SOURCE) == "Software"
+            return properties.get_value_str(ic4.PropId.TRIGGER_SOURCE) == "Software"
         except ic4.IC4Exception as error:
             if error.code not in _missing_feature_codes:
                 raise
         # 入力を選択できない機種では外部入力とソフトウェア発行を区別できない。
-        props.find_command(ic4.PropId.TRIGGER_SOFTWARE)
+        properties.find_command(ic4.PropId.TRIGGER_SOFTWARE)
         return True
     except ic4.IC4Exception as error:
         if error.code in _missing_feature_codes:
@@ -69,7 +69,7 @@ def detect_software_trigger(props: ic4.PropertyMap) -> bool:
         raise
 
 
-def set_software_trigger(props: ic4.PropertyMap, enabled: bool) -> None:
+def set_software_trigger_enabled(properties: ic4.PropertyMap, enabled: bool) -> None:
     """カメラのプロパティでソフトウェアトリガー撮影を有効・無効にする。
 
     有効にする場合は TriggerSoftware コマンドの存在を確認し、TriggerSource が
@@ -77,21 +77,21 @@ def set_software_trigger(props: ic4.PropertyMap, enabled: bool) -> None:
     無効にする場合は TriggerMode のみを Off にする。
 
     Args:
-        props: 対象カメラの PropertyMap。
+        properties: 対象カメラの PropertyMap。
         enabled: True でソフトウェアトリガー撮影、False で連続撮影。
 
     Raises:
         ic4.IC4Exception: 必要なコマンドの取得やトリガー設定に失敗した場合。
     """
     if enabled:
-        props.find_command(ic4.PropId.TRIGGER_SOFTWARE)
+        properties.find_command(ic4.PropId.TRIGGER_SOFTWARE)
         # TriggerSource を持たず、TriggerMode だけで発行できる機種もある。
         try:
-            props.set_value(ic4.PropId.TRIGGER_SOURCE, "Software")
+            properties.set_value(ic4.PropId.TRIGGER_SOURCE, "Software")
         except ic4.IC4Exception as error:
             if error.code not in _missing_feature_codes:
                 raise
-    props.set_value(ic4.PropId.TRIGGER_MODE, "On" if enabled else "Off")
+    properties.set_value(ic4.PropId.TRIGGER_MODE, "On" if enabled else "Off")
 
 
 def get_property_info(properties: ic4.PropertyMap, name: str) -> Dict[str, Any]:
@@ -278,13 +278,15 @@ def _validate_pixel_format(entry: ic4.PropEnumEntry, output_format: ic4.PixelFor
     Raises:
         ValueError: カメラの変更後の画素形式から read() が現在返す形式へ変換できない場合。
     """
-    source: Optional[ic4.PixelFormat]
+    source_format: Optional[ic4.PixelFormat]
     try:
-        source = ic4.PixelFormat(entry.value)
+        source_format = ic4.PixelFormat(entry.value)
     except ValueError:
-        source = ic4.PixelFormat.__members__.get(entry.name)
+        source_format = ic4.PixelFormat.__members__.get(entry.name)
     # メーカー固有の未知の形式は実際のストリーム構築で判定する。
-    if source is not None and output_format.name not in _image.available_output_formats(source, current=None):
+    if source_format is not None and output_format.name not in _image.list_available_output_formats(
+        source_format, current=None
+    ):
         raise ValueError(f"PixelFormat {entry.name} は {output_format.name} に変換できません。")
 
 
@@ -468,7 +470,7 @@ def get_offsets_for_state(properties: ic4.PropertyMap) -> Dict[str, Union[str, b
     return offsets
 
 
-def get_flip(properties: ic4.PropertyMap, axes: Tuple[int, ...]) -> Tuple[bool, bool]:
+def get_flip(properties: ic4.PropertyMap, software_flip_axes: Tuple[int, ...]) -> Tuple[bool, bool]:
     """カメラ側とソフトウェア側の反転を合成する。
 
     ReverseX・ReverseY の現在値とソフトウェア反転軸を比較する。
@@ -476,7 +478,7 @@ def get_flip(properties: ic4.PropertyMap, axes: Tuple[int, ...]) -> Tuple[bool, 
 
     Args:
         properties: 対象カメラの PropertyMap。
-        axes: ソフトウェア反転の軸。0 は上下、1 は左右。
+        software_flip_axes: ソフトウェア反転の軸。0 は上下、1 は左右。
 
     Returns:
         左右・上下の順で並べた、最終的な画像の反転状態を示す真偽値の組。
@@ -492,12 +494,12 @@ def get_flip(properties: ic4.PropertyMap, axes: Tuple[int, ...]) -> Tuple[bool, 
             if error.code not in _missing_feature_codes:
                 raise
             hardware = False
-        flips.append(bool(hardware) != (dimension in axes))
+        flips.append(bool(hardware) != (dimension in software_flip_axes))
     return flips[0], flips[1]
 
 
 def apply_flip(
-    properties: ic4.PropertyMap, axes: Tuple[int, ...], requested: Dict[str, bool]
+    properties: ic4.PropertyMap, software_flip_axes: Tuple[int, ...], requested_flips: Dict[str, bool]
 ) -> Tuple[int, ...]:
     """カメラに反転を適用し、ソフトウェアで反転する軸を返す。
 
@@ -510,8 +512,8 @@ def apply_flip(
 
     Args:
         properties: 対象カメラの PropertyMap。
-        axes: 現在のソフトウェア反転軸。0 は上下、1 は左右。
-        requested: ReverseX・ReverseY のうち、変更する軸と要求する反転の有無。
+        software_flip_axes: 現在のソフトウェア反転軸。0 は上下、1 は左右。
+        requested_flips: ReverseX・ReverseY のうち、変更する軸と要求する反転の有無。
 
     Returns:
         画像取得時にソフトウェアで反転する軸を昇順に並べたタプル。
@@ -519,10 +521,10 @@ def apply_flip(
     Raises:
         ic4.IC4Exception: 機能が未対応である場合以外の反転設定エラー。
     """
-    software_axes = set(axes)
+    software_axes = set(software_flip_axes)
     changed = []
     try:
-        for axis, value in requested.items():
+        for axis, value in requested_flips.items():
             dimension = 1 if axis == ic4.PropId.REVERSE_X else 0
             current = False
             try:
