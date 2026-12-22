@@ -331,13 +331,13 @@ class MyVideoCapture:
     def set_property(
         self, name: str, value: Union[int, float, bool, str], *, restart_stream: bool = False
     ) -> None:
-        """指定項目に対応する自動調整が有効なら解除してから値を設定する。
+        """入力を検証し、指定項目の自動調整が有効なら解除してから値を設定する。
 
         Args:
             name: プロパティ名。旧型カメラでも露光時間には ExposureTime を指定できる。
             value: ExposureTime はマイクロ秒（µs）、その他はカメラの単位で指定する値。
                 数値は int または float、真偽値は bool、文字列と列挙型の選択肢は str で指定する。
-                PixelFormat は数値コードも指定できる。
+                IC4 が真偽値に対応付けられる列挙型には bool、PixelFormat には数値コードも指定できる。
             restart_stream: True なら撮影を停止してから設定し、新しいストリームで再開する。
                 既定は撮影を継続する。
 

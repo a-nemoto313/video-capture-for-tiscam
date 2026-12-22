@@ -121,6 +121,14 @@ def _numeric_value(
     label = {ic4.PropId.EXPOSURE_TIME: "露光時間", ic4.PropId.GAIN: "ゲイン"}.get(name, name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{label}には数値を指定してください。")
+    mode = prop.increment_mode
+    if isinstance(prop, ic4.PropFloat) and mode == ic4.PropertyIncrementMode.VALUE_SET:
+        # 範囲の端でも単精度の読み戻し値を受け付け、書き込みには候補値そのものを使う。
+        target = value / scale
+        candidate = min(prop.valid_value_set, key=lambda item: abs(item - target), default=None)
+        if candidate is not None and isclose(target, candidate, rel_tol=1e-7):
+            return candidate
+        raise ValueError(f"{label}にはカメラが許可する値を指定してください。")
     minimum, maximum = prop.minimum, prop.maximum
     if not minimum * scale <= value <= maximum * scale:
         bounds = f"{minimum * scale:g}～{maximum * scale:g}"
@@ -135,7 +143,6 @@ def _numeric_value(
     else:
         native = value / scale
 
-    mode = prop.increment_mode
     if mode == ic4.PropertyIncrementMode.VALUE_SET and native not in prop.valid_value_set:
         raise ValueError(f"{label}にはカメラが許可する値を指定してください。")
     if mode == ic4.PropertyIncrementMode.INCREMENT:
@@ -165,8 +172,11 @@ def _validate_property_value(
         if len(value) > prop.max_length:
             raise ValueError(f"{name}は {prop.max_length} 文字以内で指定してください。")
     elif isinstance(prop, ic4.PropEnumeration):
+        if isinstance(value, bool):
+            # 真偽値と列挙名の対応は機種ごとに異なるため、IC4 に解決を任せる。
+            return
         # IC4 は PixelFormat に限り数値コードも受け付ける。
-        code = name == ic4.PropId.PIXEL_FORMAT and isinstance(value, int) and not isinstance(value, bool)
+        code = name == ic4.PropId.PIXEL_FORMAT and isinstance(value, int)
         if not isinstance(value, str) and not code:
             raise TypeError(f"{name}には選択肢名を指定してください。")
         entries = [entry for entry in prop.entries if entry.is_available]
@@ -187,7 +197,18 @@ def _validate_property_value(
 def set_property(
     properties: ic4.PropertyMap, name: str, value: Union[int, float, bool, str]
 ) -> None:
-    """対象の自動調整を解除し、設定に失敗した場合はその自動調整の状態を戻す。"""
+    """入力を検証してから自動調整を解除し、書き込み失敗時は元の状態に戻す。"""
+    manual = None
+    if name in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
+        manual, scale = _find_manual_property(properties, name)
+        manual_value = _numeric_value(manual, name, value, scale)
+    else:
+        prop = properties.find(name)
+        if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
+            value = _numeric_value(prop, name, value)
+        else:
+            _validate_property_value(prop, name, value)
+
     auto = _find_auto_property(properties, name)
     previous_auto: Optional[_AutoValue] = None
     if auto is not None:
@@ -198,19 +219,16 @@ def set_property(
             previous_auto = current
 
     try:
-        if name in (ic4.PropId.EXPOSURE_TIME, ic4.PropId.GAIN):
-            manual, scale = _find_manual_property(properties, name)
-            manual.value = _numeric_value(manual, name, value, scale)
-            return
-        prop = properties.find(name)
-        if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
-            value = _numeric_value(prop, name, value)
+        if manual is not None:
+            manual.value = manual_value
         else:
-            _validate_property_value(prop, name, value)
-        properties.set_value(name, value)
+            properties.set_value(name, value)
     except (ValueError, TypeError, OverflowError, ic4.IC4Exception):
         if auto is not None and previous_auto is not None:
-            properties.set_value(auto.name, previous_auto)
+            try:
+                properties.set_value(auto.name, previous_auto)
+            except ic4.IC4Exception:
+                _logger.exception("自動調整 %s を元の値 %s に戻せませんでした。", auto.name, previous_auto)
         raise
 
 
