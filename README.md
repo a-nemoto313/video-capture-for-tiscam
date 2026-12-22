@@ -92,6 +92,8 @@ except CameraError as error:
 
 `read()` のタイムアウトは従来どおり `(False, None)` を返します。引数の型や値の誤りは `TypeError` や `ValueError`、設定ファイルを指定せずに起動してカメラが見つからない場合は `ConnectionError` になります。
 
+SDK の初期化に必要な DLL が見つからない場合は `CameraError`、指定した設定ファイルが見つからない場合は `FileNotFoundError` が発生します。設定変更とその後の撮影再開が両方失敗した場合は、設定変更時の例外を呼び出し元に返し、撮影再開時の例外をログに記録します。
+
 以前のコードで `IC4Exception` をインポートして捕捉している場合は、インポートと `except` の両方を `CameraError` に変更してください。診断時には `error.__cause__` から元の例外を確認できます。
 
 ## 複数カメラのソフトウェアトリガー撮影
@@ -116,7 +118,9 @@ with MyVideoCapture("left.json") as left, MyVideoCapture("right.json") as right:
         cap.set_software_trigger(False)
 ```
 
-単体でも同じ手順です。`set_software_trigger()` は撮影を停止・再開します。連続撮影に戻すときは、受信キューも切り替えるため、`set_property("TriggerMode", "Off")` を使わずに `set_software_trigger(False)` を呼んでください。
+単体でも同じ手順です。`set_software_trigger()` は撮影を停止・再開します。連続撮影に戻すときは `set_software_trigger(False)` を呼びます。
+
+`set_property()` で `TriggerMode` や `TriggerSource` を変更した場合も、カメラの設定を読み直して受信方式を判定します。既定では受信方式が変わるときだけ撮影を停止・再開し、未取得の画像を破棄します。`restart_stream=True` を指定すると、設定前に撮影を停止し、変更後の受信方式で撮影を再開します。
 
 ソフトウェアトリガー待ちで保存した設定をコンストラクターや `load_properties()` で読み込むと、トリガー待ちが復元されます。`set_software_trigger(True)` は省略できます。画像はトリガーが届くまで取得できないので、先に `software_trigger()` を呼んでください。`TriggerSource` がない機種では、`TriggerMode` が On で `TriggerSoftware` があれば、外部入力と区別できないため同じ受信キューを使います。
 
@@ -189,7 +193,7 @@ print(gain["value"], gain["auto"])
 - `ExposureTime` は設定・取得ともに **マイクロ秒（µs）** です。現在値、最小値、最大値、刻み幅はすべて同じ単位です。DirectShow の `Exposure` が秒単位の機種でも、`ExposureTime` を指定すると自動で換算します。
 - `set_exposure_ms()`、`get_exposure_ms()`、`set_gain()`、`get_gain()` は廃止しました。以前の露光設定値は 1000 倍して指定してください。取得した露光時間を ms で使う場合は `exposure["value"] / 1000` で換算できます。
 - `Gain` は、dB などカメラが公開する単位で指定します。
-- 既定では撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
+- 既定では、トリガーの受信方式が変わる場合を除き、撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
 - その他のプロパティはカメラが公開する名前、単位、範囲、列挙型の選択肢に従います。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。
 - `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
 - `cap.set_flip(horizontal=True, vertical=True)` で左右・上下を反転して画像を 180 度回転します。`cap.set_flip(horizontal=False, vertical=False)` で両方を解除します。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。変更時は撮影を一時停止し、設定後に再開します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。
@@ -201,6 +205,8 @@ print(gain["value"], gain["auto"])
 数値には `int` または `float` を指定します。整数型の項目には、整数を表す `float` も指定できます。整数でない値を指定すると、丸めずに `ValueError` が発生します。数値の文字列や真偽値は数値として扱いません。
 
 真偽値には `True` または `False`、列挙型には利用可能な選択肢名または表示名を指定します。IC4 が真偽値から選択肢を一意に決められる列挙型には `bool` も指定できます。`PixelFormat` は数値コードでも指定できます。
+
+`PixelFormat` を変更するとき、現在の出力形式に変換できないと事前に判定できた場合は、カメラに書き込む前に `ValueError` が発生します。`restart_stream=True` で入力形式を変更した場合は、撮影の再開に成功してから自動再接続用の設定を更新します。
 
 カメラが設定を拒否した場合は、露光時間やゲインを含むすべての項目で `CameraError` が発生します。
 

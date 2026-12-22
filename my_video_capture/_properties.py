@@ -1,8 +1,12 @@
+"""IC4 のカメラプロパティの検証、単位換算、自動調整と反転の設定を行う。"""
+
 import logging
 from math import isclose
 from typing import Any, Dict, Optional, Tuple, Union
 
 import imagingcontrol4 as ic4
+
+from . import _image
 
 
 # 分離前のロガー名を維持し、利用側のログ設定を引き続き適用する。
@@ -159,8 +163,20 @@ def _numeric_value(
     return native
 
 
+def _validate_pixel_format(entry: ic4.PropEnumEntry, output_format: ic4.PixelFormat) -> None:
+    """現在の出力形式を維持できない入力形式を、書き込み前に拒否する。"""
+    source: Optional[ic4.PixelFormat]
+    try:
+        source = ic4.PixelFormat(entry.value)
+    except ValueError:
+        source = ic4.PixelFormat.__members__.get(entry.name)
+    # メーカー固有の未知の形式は実際のストリーム構築で判定する。
+    if source is not None and output_format.name not in _image.available_output_formats(source, current=None):
+        raise ValueError(f"PixelFormat {entry.name} は {output_format.name} に変換できません。")
+
+
 def _validate_property_value(
-    prop: ic4.Property, name: str, value: Union[int, float, bool, str]
+    prop: ic4.Property, name: str, value: Union[int, float, bool, str], output_format: ic4.PixelFormat
 ) -> None:
     """IC4 に渡す前に数値以外の型と選択肢を確認する。"""
     if isinstance(prop, ic4.PropBoolean):
@@ -181,10 +197,12 @@ def _validate_property_value(
             raise TypeError(f"{name}には選択肢名を指定してください。")
         entries = [entry for entry in prop.entries if entry.is_available]
         for entry in entries:
-            if code and value == entry.value:
-                return
-            if not code and value in (entry.name, entry.display_name):
-                return
+            matches = value == entry.value if code else value in (entry.name, entry.display_name)
+            if not matches:
+                continue
+            if name == ic4.PropId.PIXEL_FORMAT:
+                _validate_pixel_format(entry, output_format)
+            return
         choices = ", ".join(entry.name for entry in entries)
         raise ValueError(f"{name}は利用可能な選択肢（{choices}）から指定してください。")
     elif isinstance(prop, ic4.PropCommand):
@@ -195,7 +213,7 @@ def _validate_property_value(
 
 
 def set_property(
-    properties: ic4.PropertyMap, name: str, value: Union[int, float, bool, str]
+    properties: ic4.PropertyMap, name: str, value: Union[int, float, bool, str], output_format: ic4.PixelFormat
 ) -> None:
     """入力を検証してから自動調整を解除し、書き込み失敗時は元の状態に戻す。"""
     manual = None
@@ -207,7 +225,7 @@ def set_property(
         if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
             value = _numeric_value(prop, name, value)
         else:
-            _validate_property_value(prop, name, value)
+            _validate_property_value(prop, name, value, output_format)
 
     auto = _find_auto_property(properties, name)
     previous_auto: Optional[_AutoValue] = None

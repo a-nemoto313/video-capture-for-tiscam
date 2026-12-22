@@ -1,3 +1,5 @@
+"""カメラの入力形式から出力候補を求め、IC4 の画像バッファを NumPy 配列に変換する。"""
+
 from typing import Optional, Tuple
 
 import imagingcontrol4 as ic4
