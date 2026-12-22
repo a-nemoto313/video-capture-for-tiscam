@@ -1,5 +1,3 @@
-from imagingcontrol4 import IC4Exception
+from .my_video_capture import CameraError, MyVideoCapture
 
-from .my_video_capture import MyVideoCapture
-
-__all__ = ["IC4Exception", "MyVideoCapture"]
+__all__ = ["CameraError", "MyVideoCapture"]

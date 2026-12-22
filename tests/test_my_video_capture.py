@@ -14,7 +14,7 @@ from weakref import ref
 import imagingcontrol4 as ic4
 import numpy as np
 
-from my_video_capture import IC4Exception, MyVideoCapture
+from my_video_capture import CameraError, MyVideoCapture
 from my_video_capture._stream import _TriggerListener
 
 
@@ -112,7 +112,7 @@ class MyVideoCaptureTest(unittest.TestCase):
     def test_trigger_without_source_survives_stream_restart(self, trigger_sink):
         with MyVideoCapture() as cap:
             self.properties.set_value.side_effect = [
-                IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"), None,
+                ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"), None,
             ]
             cap.set_software_trigger(True)
             cap.restart_stream()
@@ -146,7 +146,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             path = Path(folder) / "camera.json"
             path.write_text(json.dumps({"ic4_state": "YQ==", "rotation": 0}))
             self.properties.get_value_str.side_effect = [
-                "On", IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"),
+                "On", ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"),
             ]
             camera.load_properties(path)
             self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
@@ -333,7 +333,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.grabber.device_save_state.assert_not_called()
 
     def test_set_property_rejects_non_numeric_exposure_and_gain(self):
-        self.properties.set_value.side_effect = IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "locked")
+        self.properties.set_value.side_effect = ic4.IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "locked")
         with MyVideoCapture() as camera:
             for name, value in (("ExposureTime", "abc"), ("ExposureTime", "5000"), ("Gain", True)):
                 with self.subTest(name=name), self.assertRaises(TypeError):
@@ -383,28 +383,28 @@ class MyVideoCaptureTest(unittest.TestCase):
                     camera.set_property(name, 1)
                     self.assertEqual(self.properties.set_value.call_args_list, [call(auto, off), call(name, 1)])
 
-    def test_set_property_propagates_original_ic4_error_for_exposure_and_gain(self):
+    def test_set_property_preserves_exposure_and_gain_errors_as_cause(self):
         with MyVideoCapture() as camera:
             for name, auto, value, prop in (
                 ("ExposureTime", "ExposureAuto", 5000, self.exposure), ("Gain", "GainAuto", 6, self.gain),
             ):
                 with self.subTest(name=name):
-                    error = IC4Exception(ic4.ErrorCode.GenICamAccessDenied, name)
+                    error = ic4.IC4Exception(ic4.ErrorCode.GenICamAccessDenied, name)
                     self.properties.set_value.reset_mock()
                     with patch.object(type(prop), "value", new=PropertyMock(side_effect=error), create=True):
-                        with self.assertRaises(IC4Exception) as caught:
+                        with self.assertRaises(CameraError) as caught:
                             camera.set_property(name, value)
-                    self.assertIs(caught.exception, error)
+                    self.assertIs(caught.exception.__cause__, error)
                     self.assertEqual(self.properties.set_value.call_args_list, [
                         call(auto, "Off"), call(auto, "Continuous"),
                     ])
 
     def test_set_property_restores_shared_auto_mode_on_write_failure(self):
         self._add_auto("OffsetAutoCenter", "On")
-        error = IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "locked")
+        error = ic4.IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "locked")
         self.properties.set_value.side_effect = [None, error, None]
         with MyVideoCapture() as camera:
-            with self.assertRaises(IC4Exception):
+            with self.assertRaises(CameraError):
                 camera.set_property("OffsetX", 12)
             self.assertEqual(self.properties.set_value.call_args_list, [
                 call("OffsetAutoCenter", "Off"), call("OffsetX", 12), call("OffsetAutoCenter", "On"),
@@ -412,12 +412,12 @@ class MyVideoCaptureTest(unittest.TestCase):
 
     def test_auto_restore_failure_preserves_original_write_error(self):
         self._add_auto("OffsetAutoCenter", "On")
-        error = IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "write failed")
-        self.properties.set_value.side_effect = [None, error, IC4Exception(ic4.ErrorCode.DeviceError, "restore")]
+        error = ic4.IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "write failed")
+        self.properties.set_value.side_effect = [None, error, ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restore")]
         with MyVideoCapture() as camera, self.assertLogs(MyVideoCapture.__module__, level="ERROR"):
-            with self.assertRaises(IC4Exception) as caught:
+            with self.assertRaises(CameraError) as caught:
                 camera.set_property("OffsetX", 12)
-            self.assertIs(caught.exception, error)
+            self.assertIs(caught.exception.__cause__, error)
 
     def test_set_property_leaves_commands_and_direct_auto_settings_alone(self):
         self.nodes["FocusAuto"] = Mock(spec=ic4.PropCommand)
@@ -464,7 +464,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.grabber.stream_setup.side_effect = [
             ic4.IC4Exception(ic4.ErrorCode.ConversionNotSupported, "Mono16"), None,
         ]
-        with self.assertRaises(ic4.IC4Exception):
+        with self.assertRaises(CameraError):
             camera.set_output_format("Mono16")
         expected = np.zeros((2, 3, 3), dtype=np.uint8)
         restored.snap_single.return_value.numpy_copy.return_value = expected
@@ -483,9 +483,9 @@ class MyVideoCaptureTest(unittest.TestCase):
         error = ic4.IC4Exception(ic4.ErrorCode.ConversionNotSupported, "Mono16")
         self.snap_sink.side_effect = [self.new_sink, Mock()]
         self.grabber.stream_setup.side_effect = [error, ic4.IC4Exception(ic4.ErrorCode.DeviceInvalid, "restore")]
-        with self.assertLogs(MyVideoCapture.__module__, level="ERROR"), self.assertRaises(ic4.IC4Exception) as caught:
+        with self.assertLogs(MyVideoCapture.__module__, level="ERROR"), self.assertRaises(CameraError) as caught:
             camera.set_output_format("Mono16")
-        self.assertIs(caught.exception, error)
+        self.assertIs(caught.exception.__cause__, error)
 
     def test_load_properties_resets_software_flip_only_after_success(self):
         camera = MyVideoCapture()
@@ -496,7 +496,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         with TemporaryDirectory() as folder:
             config = Path(folder) / "camera.json"
             config.write_text("{}", encoding="utf8")
-            with self.assertRaises(ic4.IC4Exception):
+            with self.assertRaises(CameraError):
                 camera.load_properties(config)
             self.assertEqual(camera._software_flip_axes, (0,))
             camera.load_properties(config)
@@ -534,7 +534,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "camera.json"
             path.write_text(json.dumps({"devices": entries}), encoding="utf8")
-            with self.assertRaises(ic4.IC4Exception):
+            with self.assertRaises(CameraError):
                 MyVideoCapture(path)
         self.grabber.device_open_from_state.assert_not_called()
 
@@ -544,7 +544,7 @@ class MyVideoCaptureTest(unittest.TestCase):
             path = Path(folder) / "camera.json"
             for devices in ([], [entry, entry], [{"name": "camera-a"}], [{"name": "missing", "state": {}}]):
                 path.write_text(json.dumps({"devices": devices}), encoding="utf8")
-                with self.subTest(devices=devices), self.assertRaises(ic4.IC4Exception):
+                with self.subTest(devices=devices), self.assertRaises(CameraError):
                     camera.load_properties(path)
             self.grabber.stream_stop.assert_not_called()
             self.grabber.device_close.assert_not_called()
@@ -557,15 +557,16 @@ class MyVideoCaptureTest(unittest.TestCase):
                 with self.assertRaises(FileNotFoundError):
                     open_config(path)
                 path.write_text("{", encoding="utf8")
-                with self.assertRaises(ic4.IC4Exception):
+                with self.assertRaises(CameraError):
                     open_config(path)
                 path.write_text('{"serial":"camera-b"}', encoding="utf8")
                 self.grabber.device_open_from_state_file.side_effect = ic4.IC4Exception(
                     ic4.ErrorCode.DeviceInvalid, "camera-b missing"
                 )
-                with self.assertRaises(ic4.IC4Exception) as caught:
+                with self.assertRaises(CameraError) as caught:
                     open_config(path)
-                self.assertEqual(caught.exception.code, ic4.ErrorCode.DeviceInvalid)
+                self.assertEqual(str(caught.exception), "camera-b missing")
+                self.assertIs(caught.exception.__cause__, self.grabber.device_open_from_state_file.side_effect)
                 path.unlink()
 
     def test_save_and_load_preserve_centering_and_manual_offsets(self):
@@ -606,13 +607,13 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.nodes["OffsetX"] = Mock(spec=ic4.PropInteger, is_available=True, is_readonly=False, value=0)
         self.nodes["OffsetY"] = Mock(spec=ic4.PropInteger, is_available=False)
         self.grabber.device_save_state.return_value = bytearray(b'{"properties":{}}')
-        self.grabber.device_open_from_state_file.side_effect = IC4Exception(ic4.ErrorCode.DeviceError, "load")
+        self.grabber.device_open_from_state_file.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "load")
         with TemporaryDirectory() as folder, MyVideoCapture(auto_reconnect=True) as camera:
             path = Path(folder) / "invalid.json"
             path.write_text("{}", encoding="utf8")
             _, state = camera._reconnect_state
             self.assertEqual(json.loads(state)["properties"], {"OffsetAutoCenter": "Off", "OffsetX": 0})
-            with self.assertRaises(IC4Exception):
+            with self.assertRaises(CameraError):
                 camera.load_properties(path)
             self.grabber.device_open_from_state.assert_called_once_with(state)
 
@@ -719,6 +720,28 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.assertNotIn("auto", gamma)
             self.assertEqual(gamma["value"], 1.2)
 
+    def test_unexpected_read_error_keeps_message_and_cause(self):
+        error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "画像を取得できません。")
+        self.original_sink.snap_single.side_effect = error
+        with MyVideoCapture() as camera:
+            with self.assertRaises(CameraError) as caught:
+                camera.read(timeout_ms=50)
+        self.assertEqual(str(caught.exception), "画像を取得できません。")
+        self.assertIs(caught.exception.__cause__, error)
+
+    def test_unknown_property_raises_camera_error(self):
+        with MyVideoCapture() as camera, self.assertRaises(CameraError):
+            camera.get_property_info("UnknownProperty")
+
+    def test_image_size_failure_raises_camera_error(self):
+        error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "画像サイズを取得できません。")
+        with MyVideoCapture() as camera, patch.object(
+            type(self.original_sink), "output_image_type", new=PropertyMock(side_effect=error), create=True
+        ):
+            for name in ("width", "height"):
+                with self.subTest(name=name), self.assertRaises(CameraError):
+                    getattr(camera, name)
+
     def test_timeout_does_not_indicate_camera_loss(self):
         camera = MyVideoCapture()
         self.original_sink.snap_single.side_effect = ic4.IC4Exception(ic4.ErrorCode.Timeout, "timeout")
@@ -785,7 +808,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.grabber.stream_setup.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "start failed")
         self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_open", False)
 
-        with self.assertRaises(ic4.IC4Exception):
+        with self.assertRaises(CameraError):
             MyVideoCapture(on_disconnect=Mock())
 
         self.grabber.event_remove_device_lost.assert_called_once_with(self.grabber.event_add_device_lost.return_value)
@@ -875,7 +898,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.properties.get_value_bool.return_value = False
         error = ic4.IC4Exception(ic4.ErrorCode.GenICamDeviceError, "ReverseY")
         self.properties.set_value.side_effect = [None, error, None]
-        with self.assertRaises(ic4.IC4Exception):
+        with self.assertRaises(CameraError):
             camera.set_flip(horizontal=True, vertical=True)
         self.assertEqual(self.properties.set_value.call_args_list, [
             call(ic4.PropId.REVERSE_X, True), call(ic4.PropId.REVERSE_Y, True),
@@ -890,9 +913,9 @@ class MyVideoCaptureTest(unittest.TestCase):
         rollback_error = ic4.IC4Exception(ic4.ErrorCode.GenICamNotImplemented, "ReverseX")
         self.properties.set_value.side_effect = [None, write_error, rollback_error]
         with self.assertLogs(MyVideoCapture.__module__, level="ERROR") as logs:
-            with self.assertRaises(ic4.IC4Exception) as raised:
+            with self.assertRaises(CameraError) as raised:
                 camera.set_flip(horizontal=True, vertical=True)
-        self.assertIs(raised.exception, write_error)
+        self.assertIs(raised.exception.__cause__, write_error)
         self.assertIs(logs.records[0].exc_info[1], rollback_error)
         self.grabber.stream_setup.assert_called_with(self.new_sink)
 
@@ -1047,7 +1070,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         camera = MyVideoCapture()
         self.grabber.stream_setup.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restart failed")
 
-        with self.assertRaises(ic4.IC4Exception):
+        with self.assertRaises(CameraError):
             camera.set_property("ExposureTime", 5000, restart_stream=True)
 
         self.assertEqual(camera.read(timeout_ms=50), (False, None))
@@ -1078,9 +1101,9 @@ class MyVideoCaptureTest(unittest.TestCase):
         camera = MyVideoCapture(auto_reconnect=True)
         self.addCleanup(camera.release)
 
-        with self.assertRaises(IC4Exception) as raised:
+        with self.assertRaises(CameraError) as raised:
             restart(camera)
-        self.assertIs(raised.exception, restart_error)
+        self.assertIs(raised.exception.__cause__, restart_error)
 
         captured = []
         reader = Thread(target=lambda: captured.append(camera.read()), daemon=True)
@@ -1228,10 +1251,10 @@ class MyVideoCaptureTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             config = Path(directory) / "camera.json"
             config.write_text("{}", encoding="utf-8")
-            with self.assertRaises(ic4.IC4Exception) as raised:
+            with self.assertRaises(CameraError) as raised:
                 camera.load_properties(config)
-        self.assertIs(raised.exception, load_error)
-        self.assertIs(raised.exception.__cause__, restore_error)
+        self.assertIs(raised.exception.__cause__, load_error)
+        self.assertIs(load_error.__cause__, restore_error)
 
         captured = []
         reader = Thread(target=lambda: captured.append(camera.read()), daemon=True)
@@ -1243,6 +1266,15 @@ class MyVideoCaptureTest(unittest.TestCase):
         finally:
             camera.release()
             reader.join(timeout=2)
+
+    def test_property_dialog_failure_is_reported_as_camera_error(self):
+        with MyVideoCapture() as camera, patch.object(ic4, "Dialogs", create=True) as dialogs, patch.object(
+            ic4, "PropertyDialogFlags", create=True
+        ):
+            dialogs.grabber_device_properties.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "dialog")
+            with self.assertRaises(CameraError):
+                camera.show_property_dialog()
+            self.assertFalse(camera._dialog_open)
 
     def test_property_dialog_rejects_disconnected_and_released_cameras(self):
         self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_valid", False)

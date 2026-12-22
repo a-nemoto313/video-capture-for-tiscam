@@ -1,12 +1,13 @@
 import logging
 from contextlib import contextmanager
+from functools import wraps
 from math import ceil
 from operator import index
 from pathlib import Path
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from types import TracebackType
-from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, SupportsIndex, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, SupportsIndex, Tuple, Type, TypeVar, Union, cast
 from weakref import ReferenceType, ref
 
 import imagingcontrol4 as ic4
@@ -17,9 +18,27 @@ from ._config import _Config, _Path
 
 
 _Callback = Callable[[], object]
+_Method = TypeVar("_Method", bound=Callable[..., Any])
 _ReadResult = Union[Tuple[Literal[True], np.ndarray], Tuple[Literal[False], None]]
 _library_lock = Lock()
 _logger = logging.getLogger(__name__)
+
+
+class CameraError(Exception):
+    """カメラの初期化、画像取得、設定などに失敗したことを示す。"""
+
+
+def _translate_camera_errors(method: _Method) -> _Method:
+    """内部での再試行や復元を終えても残った SDK の例外を公開用に変換する。"""
+
+    @wraps(method)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(*args, **kwargs)
+        except ic4.IC4Exception as error:
+            raise CameraError(error.message) from error
+
+    return cast(_Method, wrapper)
 
 
 def _init_library() -> None:
@@ -40,6 +59,7 @@ class MyVideoCapture:
         height (int): 取得画像の高さ（ピクセル）。取得停止時は 0。
     """
 
+    @_translate_camera_errors
     def __init__(
         self,
         config_file_path: _Path = "",
@@ -60,7 +80,7 @@ class MyVideoCapture:
             TypeError: 通知用の引数が呼び出せない場合。
             FileNotFoundError: 指定した設定ファイルが存在しない場合。
             ConnectionError: 設定を指定せずに起動し、IC4 対応デバイスが見つからなかった場合。
-            ic4.IC4Exception: デバイスを開けなかった場合や画像取得を開始できなかった場合。
+            CameraError: カメラの初期化、設定の読み込み、画像取得の開始に失敗した場合。
         """
         for name, callback in (("on_disconnect", on_disconnect), ("on_reconnect", on_reconnect)):
             if callback is not None and not callable(callback):
@@ -126,6 +146,7 @@ class MyVideoCapture:
                 # インタープリター終了時は IC4 が既に終了していることがある。
                 pass
 
+    @_translate_camera_errors
     def read(self, timeout_ms: SupportsIndex = -1) -> _ReadResult:
         """次のフレームを取得する。
 
@@ -138,7 +159,7 @@ class MyVideoCapture:
 
         Raises:
             ValueError: 待機時間が -1 未満の場合。
-            ic4.IC4Exception: IC4 で予期しない画像取得エラーが発生した場合。
+            CameraError: 画像取得中に予期しないエラーが発生した場合。
         """
         timeout_ms = index(timeout_ms)
         if timeout_ms < -1:
@@ -196,6 +217,7 @@ class MyVideoCapture:
                 return True, frame
         return False, None
 
+    @_translate_camera_errors
     def restart_stream(self) -> None:
         """接続中のカメラで、現在の出力形式のまま撮影を停止・再開する。
 
@@ -205,7 +227,7 @@ class MyVideoCapture:
         Raises:
             ConnectionError: カメラに接続されていない場合。
             RuntimeError: カメラの設定画面が開いている場合。
-            ic4.IC4Exception: ストリームの停止または再開に失敗した場合。
+            CameraError: ストリームの停止または再開に失敗した場合。
         """
         with self._lock:
             self._check_dialog_closed()
@@ -220,11 +242,13 @@ class MyVideoCapture:
                 if self._sink is None and self._reconnect_event is not None:
                     self._reconnect_event.set()
 
+    @_translate_camera_errors
     def release(self) -> None:
         """画像取得と通知を終了する。設定画面の表示中は、画面を閉じた後にデバイスを閉じる。"""
         with self._lock:
             self._release_resources()
 
+    @_translate_camera_errors
     def save_properties(self, file_path: _Path) -> None:
         """デバイス状態と画像の向きを同じ JSON に保存する。
 
@@ -258,6 +282,7 @@ class MyVideoCapture:
         self._software_trigger = _properties.detect_software_trigger(self._grabber.device_property_map)
         self._start_stream()
 
+    @_translate_camera_errors
     def load_properties(self, config_file_path: _Path) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
 
@@ -267,7 +292,7 @@ class MyVideoCapture:
         Raises:
             FileNotFoundError: 設定ファイルが見つからなかった場合。
             RuntimeError: カメラの設定画面が開いている場合。
-            ic4.IC4Exception: カメラの設定復元やストリーム開始に失敗した場合。
+            CameraError: カメラの設定復元やストリーム開始に失敗した場合。
         """
         config_path = Path(config_file_path)
 
@@ -300,6 +325,7 @@ class MyVideoCapture:
                         raise load_error from restore_error
                 raise
 
+    @_translate_camera_errors
     def set_software_trigger(self, enabled: bool) -> None:
         """撮影を再開し、ソフトウェアトリガー撮影と連続撮影を切り替える。
 
@@ -312,13 +338,14 @@ class MyVideoCapture:
             _properties.set_software_trigger(self._grabber.device_property_map, enabled)
             self._software_trigger = enabled
 
+    @_translate_camera_errors
     def software_trigger(self) -> None:
         """画像の到着を待たずに、接続中のカメラにトリガーを発行する。
 
         Raises:
             RuntimeError: トリガーが無効、または設定画面が開いている場合。
             ConnectionError: 撮影中のカメラに接続できない場合。
-            ic4.IC4Exception: コマンドの実行に失敗した場合。
+            CameraError: コマンドの実行に失敗した場合。
         """
         with self._lock:
             self._check_dialog_closed()
@@ -328,6 +355,7 @@ class MyVideoCapture:
                 raise ConnectionError("カメラが撮影中ではありません。")
             self._grabber.device_property_map.execute_command(ic4.PropId.TRIGGER_SOFTWARE)
 
+    @_translate_camera_errors
     def set_property(
         self, name: str, value: Union[int, float, bool, str], *, restart_stream: bool = False
     ) -> None:
@@ -346,11 +374,12 @@ class MyVideoCapture:
             RuntimeError: カメラの設定画面が開いている場合。
             TypeError: 指定した値の型がプロパティに合わない場合。
             ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
-            ic4.IC4Exception: プロパティの取得・設定、撮影の停止・再開、状態保存に失敗した場合。
+            CameraError: プロパティの取得・設定、撮影の停止・再開、状態保存に失敗した場合。
         """
         with self._camera_setting_change(name, restart_stream=restart_stream):
             _properties.set_property(self._grabber.device_property_map, name, value)
 
+    @_translate_camera_errors
     def get_property_info(self, name: str) -> Dict[str, Any]:
         """デバイスプロパティの値と設定条件を取得する。
 
@@ -365,6 +394,7 @@ class MyVideoCapture:
         with self._lock:
             return _properties.get_property_info(self._grabber.device_property_map, name)
 
+    @_translate_camera_errors
     def available_output_formats(self) -> Tuple[str, ...]:
         """撮影を続けながら、現在の入力で選べる出力形式を調べる。
 
@@ -383,6 +413,7 @@ class MyVideoCapture:
         current = self._output_format if self._sink is not None else None
         return _image.available_output_formats(source, current)
 
+    @_translate_camera_errors
     def set_output_format(self, pixel_format: str) -> None:
         """撮影を一時停止し、read() が返す配列の形式を切り替える。
 
@@ -396,7 +427,7 @@ class MyVideoCapture:
             ValueError: 現在の入力で選べない形式を指定した場合。
             RuntimeError: カメラの設定画面が開いている場合。
             ConnectionError: カメラに接続されていない場合。
-            ic4.IC4Exception: カメラの入力を指定形式に変換できない場合など。
+            CameraError: カメラの入力を指定形式に変換できない場合など。
         """
         with self._lock:
             self._check_dialog_closed()
@@ -424,6 +455,7 @@ class MyVideoCapture:
                 if self._sink is None and self._reconnect_event is not None:
                     self._reconnect_event.set()
 
+    @_translate_camera_errors
     def set_flip(self, *, horizontal: Optional[bool] = None, vertical: Optional[bool] = None) -> None:
         """撮影を一時停止して反転を設定し、カメラが対応しない軸は取得時に反転する。
 
@@ -438,7 +470,7 @@ class MyVideoCapture:
             TypeError: 軸の指定が bool または None 以外の場合。
             RuntimeError: カメラの設定画面が開いている場合。
             ConnectionError: 反転設定の変更後に接続が失われた場合。
-            ic4.IC4Exception: デバイスへのアクセスやストリームの再開などに失敗した場合。
+            CameraError: デバイスへのアクセスやストリームの再開などに失敗した場合。
         """
         axes = {ic4.PropId.REVERSE_X: horizontal, ic4.PropId.REVERSE_Y: vertical}
         requested = {axis: value for axis, value in axes.items() if value is not None}
@@ -476,7 +508,7 @@ class MyVideoCapture:
         Raises:
             ConnectionError: カメラが未接続または解放済みの場合。
             RuntimeError: カメラの設定画面が既に開いている場合。
-            ic4.IC4Exception: 接続中のカメラで設定画面の表示に失敗した場合。
+            CameraError: 接続中のカメラで設定画面の表示に失敗した場合。
         """
         with self._lock:
             self._check_dialog_closed()
@@ -493,6 +525,7 @@ class MyVideoCapture:
                 return
         self._run_property_dialog()
 
+    @_translate_camera_errors
     def _run_property_dialog(self) -> None:
         """ダイアログを表示し、終了後に設定保存または保留中の解放を行う。"""
         dialog_closed = False
@@ -528,6 +561,7 @@ class MyVideoCapture:
                     if self._reconnect_event is not None:
                         self._reconnect_event.set()
 
+    @_translate_camera_errors
     def list_available_properties(self) -> List[str]:
         """カメラが公開している利用可能なプロパティの名前を返す。"""
         with self._lock:
@@ -537,17 +571,20 @@ class MyVideoCapture:
             ]
 
     @property
+    @_translate_camera_errors
     def is_connected(self) -> bool:
         """開いているカメラに IC4 がアクセスできる場合に True を返す。"""
         return self._grabber.is_device_valid
 
     @property
+    @_translate_camera_errors
     def width(self) -> int:
         """取得画像の幅を返す。取得停止時は 0 を返す。"""
         image_type = self._stream_image_type()
         return image_type.width if image_type is not None else 0
 
     @property
+    @_translate_camera_errors
     def height(self) -> int:
         """取得画像の高さを返す。取得停止時は 0 を返す。"""
         image_type = self._stream_image_type()
