@@ -1,3 +1,5 @@
+"""IC4 カメラの撮影、設定変更、切断通知と自動再接続を管理する。"""
+
 import logging
 from contextlib import contextmanager
 from functools import wraps
@@ -33,6 +35,18 @@ def _translate_camera_errors(method: _Method) -> _Method:
 
     @wraps(method)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
+        """元のメソッドが送出した IC4Exception を CameraError に変換する。
+
+        Args:
+            *args: 元のメソッドに渡す位置引数。
+            **kwargs: 元のメソッドに渡すキーワード引数。
+
+        Returns:
+            元のメソッドの戻り値。
+
+        Raises:
+            CameraError: IC4 の操作に失敗した場合。元の例外は __cause__ に保持する。
+        """
         try:
             return method(*args, **kwargs)
         except ic4.IC4Exception as error:
@@ -132,7 +146,11 @@ class MyVideoCapture:
                 raise
 
     def __enter__(self) -> "MyVideoCapture":
-        """コンテキスト内で利用するカメラを返す。"""
+        """カメラを with ブロックで利用できるようにする。
+
+        Returns:
+            このカメラインスタンス。
+        """
         return self
 
     def __exit__(
@@ -141,7 +159,16 @@ class MyVideoCapture:
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
     ) -> None:
-        """コンテキストの終了時にカメラと通知登録を解放する。"""
+        """with ブロックの終了時にカメラと通知登録を解放する。
+
+        Args:
+            exc_type: ブロック内で発生した例外の型。正常終了時は None。
+            exc_value: 発生した例外。正常終了時は None。
+            traceback: 例外のトレースバック。正常終了時は None。
+
+        Raises:
+            CameraError: カメラや通知登録の解放に失敗した場合。
+        """
         self.release()
 
     def __del__(self) -> None:
@@ -159,13 +186,14 @@ class MyVideoCapture:
         """次のフレームを取得する。
 
         Args:
-            timeout_ms: 待機時間（ミリ秒）。自動再接続の待ち時間を含む。-1 は無期限。
+            timeout_ms: 自動再接続を含む待機時間（ミリ秒）。-1 は無期限、0 は待機なし。
 
         Returns:
             成功時は (True, frame)。既定は BGR の uint8 配列。モノクロ指定時は2次元配列。
             取得できなければ (False, None)。自動再接続中は指定した期限まで復帰を待つ。
 
         Raises:
+            TypeError: 待機時間を整数として扱えない場合。
             ValueError: 待機時間が -1 未満の場合。
             CameraError: 画像取得中に予期しないエラーが発生した場合。
         """
@@ -253,7 +281,13 @@ class MyVideoCapture:
 
     @_translate_camera_errors
     def release(self) -> None:
-        """画像取得と通知を終了する。設定画面の表示中は、画面を閉じた後にデバイスを閉じる。"""
+        """画像取得、通知、再接続の待機を終了する。
+
+        設定画面の表示中は、画面を閉じた後にデバイスを閉じる。
+
+        Raises:
+            CameraError: IC4 の通知登録の解除やデバイスの解放に失敗した場合。
+        """
         with self._lock:
             self._release_resources()
 
@@ -265,6 +299,10 @@ class MyVideoCapture:
 
         Args:
             file_path: 保存先のパス。
+
+        Raises:
+            CameraError: デバイス状態や画像の向きを取得できなかった場合。
+            OSError: 設定ファイルの書き込みや置き換えに失敗した場合。
         """
         with self._lock:
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
@@ -351,6 +389,12 @@ class MyVideoCapture:
 
         Args:
             enabled: True でトリガー待ち、False で連続撮影。
+
+        Raises:
+            TypeError: enabled が bool 以外の場合。
+            RuntimeError: カメラの設定画面が開いている場合。
+            ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
+            CameraError: トリガーの設定、撮影の停止・再開、状態保存に失敗した場合。
         """
         if not isinstance(enabled, bool):
             raise TypeError("enabled には bool を指定してください。")
@@ -410,6 +454,9 @@ class MyVideoCapture:
             型、現在値、書き込み制限、数値の範囲と刻み幅、列挙型の選択肢を持つ辞書。
             該当しない範囲や選択肢は None。ExposureTime の数値はすべてマイクロ秒（µs）。
             自動調整との対応が定義された項目は auto に現在の状態を返す。未対応なら None。
+
+        Raises:
+            CameraError: 指定したプロパティが見つからないか、情報を取得できない場合。
         """
         with self._lock:
             return _properties.get_property_info(self._grabber.device_property_map, name)
@@ -423,6 +470,7 @@ class MyVideoCapture:
 
         Raises:
             ConnectionError: カメラに接続されていない場合。
+            CameraError: 入力形式や変換可能な形式を取得できなかった場合。
         """
         with self._lock:
             if not self.is_connected:
@@ -430,6 +478,15 @@ class MyVideoCapture:
             return self._available_output_formats(_image.source_format(self._grabber.device_property_map))
 
     def _available_output_formats(self, source: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
+        """入力形式と撮影中の出力形式から、選択できる出力形式を求める。
+
+        Args:
+            source: カメラの入力形式。IC4 が識別できない場合は None。
+
+        Returns:
+            出力形式名のタプル。入力形式が不明な場合は使用中の形式だけを返し、
+            撮影も停止していれば空のタプルを返す。
+        """
         current = self._output_format if self._sink is not None else None
         return _image.available_output_formats(source, current)
 
@@ -502,6 +559,12 @@ class MyVideoCapture:
             self._apply_flip(requested)
 
     def _apply_flip(self, requested: Dict[str, bool]) -> None:
+        """カメラ側で可能な反転を適用し、画像取得時に反転する軸を更新する。
+
+        Args:
+            requested: ReverseX（左右）と ReverseY（上下）のうち、変更する軸と反転の有無。
+                指定しなかった軸は現在の設定を維持する。
+        """
         self._software_flip_axes = _properties.apply_flip(
             self._grabber.device_property_map, self._software_flip_axes, requested
         )
@@ -566,6 +629,9 @@ class MyVideoCapture:
     @_translate_camera_errors
     def list_available_properties(self) -> List[str]:
         """カメラが公開している利用可能なプロパティの名前を返す。
+
+        Returns:
+            カテゴリーを除いた、現在利用できるプロパティ名のリスト。
 
         Raises:
             ConnectionError: カメラが未接続または解放済みの場合。
@@ -699,6 +765,11 @@ class MyVideoCapture:
         reconnect_event = Event() if self._auto_reconnect else None
 
         def notify(_grabber: ic4.Grabber) -> None:
+            """切断時に再接続の待機を解除し、登録済みのコールバックを別スレッドで呼ぶ。
+
+            Args:
+                _grabber: IC4 が切断を検出したグラバー。
+            """
             # IC4 の通知スレッドの外で、カメラの操作や呼び出し側への通知を行う。
             if reconnect_event is not None:
                 reconnect_event.set()

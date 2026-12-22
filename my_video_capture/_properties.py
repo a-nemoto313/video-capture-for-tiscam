@@ -1,3 +1,5 @@
+"""IC4 のカメラプロパティの検証、単位換算、自動調整と反転の設定を行う。"""
+
 import logging
 from math import isclose
 from typing import Any, Dict, Optional, Tuple, Union

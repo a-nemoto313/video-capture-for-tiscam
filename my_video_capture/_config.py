@@ -1,3 +1,5 @@
+"""カメラの設定ファイルを読み書きし、再接続に使うデバイス状態を保存する。"""
+
 import base64
 import json
 from os import PathLike

@@ -1,3 +1,5 @@
+"""撮影方式に合わせて IC4 の画像受信先を選び、ストリームを開始する。"""
+
 from queue import Empty, Queue
 from typing import Optional, Tuple, Union
 
@@ -7,16 +9,40 @@ from . import _image
 
 
 class _TriggerListener(ic4.QueueSinkListener):
+    """トリガー撮影で届いた画像を読み出し側に受信順で渡す。
+
+    Attributes:
+        frames: 未取得の画像バッファを保持するキュー。None はストリームの停止を示す。
+    """
+
     def __init__(self) -> None:
+        """最初の接続に備えて空の受信キューを用意する。"""
         self.frames: Queue[Optional[ic4.ImageBuffer]] = Queue()
 
     def sink_connected(self, sink: ic4.QueueSink, image_type: ic4.ImageType, min_buffers_required: int) -> bool:
+        """新しいストリーム専用の受信キューと画像バッファを用意する。
+
+        Args:
+            sink: 接続先のキューシンク。
+            image_type: シンクが受信する画像の形式とサイズ。
+            min_buffers_required: IC4 がストリームの維持に必要とする最小バッファ数。
+
+        Returns:
+            バッファの確保に成功し、ストリームの開始を許可する場合は True。
+        """
         # 同じシンクの再開時も、停止通知は旧ストリームの読み出し側に残す。
         self.frames = Queue()
         sink.alloc_and_queue_buffers(min_buffers_required + 1)
         return True
 
     def frames_queued(self, sink: ic4.QueueSink) -> None:
+        """到着済みの画像を IC4 の出力キューから受信キューへ移す。
+
+        出力キューが空になるか、停止要求を受け取った時点で処理を終える。
+
+        Args:
+            sink: 画像の到着を通知したキューシンク。
+        """
         # SDK の出力キューに画像を残すと、read まで通知が繰り返される。
         while not sink.is_cancel_requested:
             buffer = sink.try_pop_output_buffer()
@@ -25,6 +51,11 @@ class _TriggerListener(ic4.QueueSinkListener):
             self.frames.put(buffer)
 
     def sink_disconnected(self, sink: ic4.QueueSink) -> None:
+        """未取得の画像バッファを解放し、画像を待つ読み出し側に停止を通知する。
+
+        Args:
+            sink: ストリームが停止したキューシンク。
+        """
         while True:
             try:
                 buffer = self.frames.get_nowait()
@@ -39,11 +70,27 @@ class _TriggerSink(ic4.QueueSink):
     """他のカメラを読み出している間に届いた画像も保持する。"""
 
     def __init__(self, pixel_format: ic4.PixelFormat) -> None:
+        """トリガー発行後に届く画像を保持するシンクを初期化する。
+
+        Args:
+            pixel_format: シンクで受け取る画像の画素形式。
+        """
         self._listener = _TriggerListener()
         super().__init__(self._listener, accepted_pixel_formats=[pixel_format])
 
     def snap_single(self, timeout_ms: int) -> ic4.ImageBuffer:
-        """受信済みの画像を優先し、空なら期限まで到着を待つ。"""
+        """受信キューから最も古い画像を取り出し、空なら到着を待つ。
+
+        Args:
+            timeout_ms: 画像を待つ時間（ミリ秒）。0 の場合は待機しない。
+
+        Returns:
+            受信した画像バッファ。呼び出し側で使用後に release() を呼ぶ。
+
+        Raises:
+            ValueError: 待機時間が負の場合。
+            ic4.IC4Exception: 待機時間を過ぎた場合、または停止通知を受け取った場合。
+        """
         try:
             buffer = self._listener.frames.get(timeout=timeout_ms / 1000)
         except Empty:
