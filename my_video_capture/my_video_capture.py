@@ -384,7 +384,7 @@ class MyVideoCapture:
         with self._lock:
             self._check_connected()
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
-            _config.save_config(file_path, _config.save_device_state(self._grabber), flips)
+            _config.save_config(file_path, _config.get_device_state(self._grabber), flips)
 
     def _open_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。
@@ -489,7 +489,7 @@ class MyVideoCapture:
             self._check_dialog_closed()
             config = _config.read_config(config_path)
             self._register_disconnect_callback()
-            previous_state = _config.save_device_state(self._grabber) if self._grabber.is_device_valid else None
+            previous_state = _config.get_device_state(self._grabber) if self._grabber.is_device_valid else None
             previous_axes = self._software_flip_axes
             previous_trigger = self._software_trigger
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
@@ -1038,7 +1038,7 @@ class MyVideoCapture:
 
         同じ機種の別個体に設定を適用しないよう、一意名とカメラの識別情報・撮影設定を含む
         バイト列を組にして保持する。バイト列の取得には撮影範囲の位置を補完する
-        _config.save_device_state() を使う。
+        _config.get_device_state() を使う。
         ソフトウェア反転軸や要求出力形式はインスタンスの属性として保持する。
 
         Raises:
@@ -1046,7 +1046,7 @@ class MyVideoCapture:
         """
         if self._auto_reconnect:
             device_name = self._grabber.device_info.unique_name
-            self._reconnect_state = (device_name, _config.save_device_state(self._grabber))
+            self._reconnect_state = (device_name, _config.get_device_state(self._grabber))
 
     @staticmethod
     def _wait_for_reconnect(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:

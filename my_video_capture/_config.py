@@ -115,7 +115,7 @@ def read_config(path: Path) -> _Config:
     return state, (flips[0], flips[1])
 
 
-def save_device_state(grabber: ic4.Grabber) -> bytearray:
+def get_device_state(grabber: ic4.Grabber) -> bytearray:
     """カメラの識別情報と撮影設定を取得し、センサー上の撮影範囲の位置を補う。
 
     Grabber.device_save_state() でカメラの識別情報と撮影設定を取得する。
