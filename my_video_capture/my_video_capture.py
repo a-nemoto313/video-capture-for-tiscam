@@ -2,6 +2,7 @@
 
 import logging
 from contextlib import contextmanager
+from errno import ENOENT
 from functools import wraps
 from math import ceil
 from operator import index
@@ -17,6 +18,7 @@ import numpy as np
 
 from . import _config, _image, _properties, _stream
 from ._config import _Config, _Path
+from ._errors import CameraConfigError, CameraConnectionError, CameraError, CameraStateError
 
 
 _Callback = Callable[[], object]
@@ -24,10 +26,6 @@ _Method = TypeVar("_Method", bound=Callable[..., Any])
 _ReadResult = Union[Tuple[Literal[True], np.ndarray], Tuple[Literal[False], None]]
 _library_lock = Lock()
 _logger = logging.getLogger(__name__)
-
-
-class CameraError(Exception):
-    """カメラの初期化、画像取得、設定などに失敗したことを示す。"""
 
 
 def _translate_camera_errors(method: _Method) -> _Method:
@@ -50,6 +48,10 @@ def _translate_camera_errors(method: _Method) -> _Method:
         try:
             return method(*args, **kwargs)
         except ic4.IC4Exception as error:
+            if error.code in (ic4.ErrorCode.DeviceNotFound, ic4.ErrorCode.DeviceInvalid):
+                raise CameraConnectionError(error.message) from error
+            if error.code == ic4.ErrorCode.InvalidOperation:
+                raise CameraStateError(error.message) from error
             raise CameraError(error.message) from error
 
     return cast(_Method, wrapper)
@@ -100,8 +102,9 @@ class MyVideoCapture:
         Raises:
             TypeError: 通知用の引数が呼び出せない場合。
             FileNotFoundError: 指定した設定ファイルが存在しない場合。
-            ConnectionError: 設定を指定せずに起動し、IC4 対応デバイスが見つからなかった場合。
-            CameraError: カメラの初期化、設定の読み込み、画像取得の開始に失敗した場合。
+            CameraConfigError: 設定ファイルを読み取れないか、形式が不正な場合。
+            CameraConnectionError: 対象のカメラが見つからないか、接続が失われた場合。
+            CameraError: カメラの初期化、設定の適用、画像取得の開始に失敗した場合。
         """
         for name, callback in (("on_disconnect", on_disconnect), ("on_reconnect", on_reconnect)):
             if callback is not None and not callable(callback):
@@ -126,7 +129,7 @@ class MyVideoCapture:
         # 同じ個体に設定を復元するため、一意名とデバイス状態を組で保持する。
         self._reconnect_state: Optional[Tuple[str, bytearray]] = None
         self._dialog_open = False
-        self._close_after_dialog = False
+        self._released = False
 
         with self._lock:
             try:
@@ -137,7 +140,7 @@ class MyVideoCapture:
                 else:
                     devices = ic4.DeviceEnum.devices()
                     if not devices:
-                        raise ConnectionError("IC4 対応カメラが見つかりません。")
+                        raise CameraConnectionError("IC4 対応カメラが見つかりません。")
                     self._grabber.device_open(devices[0])
                 self._start_after_open()
                 self._remember_camera_state()
@@ -173,7 +176,7 @@ class MyVideoCapture:
 
     def __del__(self) -> None:
         """破棄時に残っているカメラと通知登録の解放を試みる。"""
-        if hasattr(self, "_close_after_dialog"):
+        if hasattr(self, "_released"):
             try:
                 with self._lock:
                     self._release_resources()
@@ -262,14 +265,13 @@ class MyVideoCapture:
         新しいストリームの開始に失敗した場合、auto_reconnect が有効なら再接続を試みる。
 
         Raises:
-            ConnectionError: カメラに接続されていない場合。
-            RuntimeError: カメラの設定画面が開いている場合。
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みか、設定画面が開いている場合。
             CameraError: ストリームの停止または再開に失敗した場合。
         """
         with self._lock:
             self._check_dialog_closed()
-            if not self.is_connected:
-                raise ConnectionError("カメラに接続されていません。")
+            self._check_connected()
             if self._grabber.is_streaming:
                 self._grabber.stream_stop()
             self._sink = None
@@ -301,27 +303,39 @@ class MyVideoCapture:
             file_path: 保存先のパス。
 
         Raises:
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みの場合。
             CameraError: デバイス状態や画像の向きを取得できなかった場合。
             OSError: 設定ファイルの書き込みや置き換えに失敗した場合。
         """
         with self._lock:
+            self._check_connected()
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
             _config.save_config(file_path, _config.save_device_state(self._grabber), flips)
 
     def _open_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。"""
-        if config is None:
-            self._grabber.device_open_from_state_file(str(path))
-            self._software_flip_axes = ()
-            return
-        state, flips = config
-        self._grabber.device_open_from_state(state)
-        if flips is None:
-            # IC Capture 4 の ReverseX/Y はデバイス状態に含まれるため上書きしない。
-            self._software_flip_axes = ()
-            return
+        try:
+            if config is None:
+                self._grabber.device_open_from_state_file(str(path))
+                flips = None
+            else:
+                state, flips = config
+                self._grabber.device_open_from_state(state)
+        except ic4.IC4Exception as error:
+            # 設定が一部でも適用された可能性のある失敗は、読み取りエラーに含めない。
+            if config is None and error.code == ic4.ErrorCode.FilePathNotFound:
+                raise FileNotFoundError(ENOENT, error.message, str(path)) from error
+            if error.code == ic4.ErrorCode.ParseError or (
+                config is None and error.code in (ic4.ErrorCode.FileAccessDenied, ic4.ErrorCode.FileFailedToReadData)
+            ):
+                raise CameraConfigError(f"設定を読み込めません。{path}: {error.message}") from error
+            raise
+
         self._software_flip_axes = ()
-        self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
+        # IC Capture 4 の ReverseX/Y はデバイス状態に含まれるため上書きしない。
+        if flips is not None:
+            self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
 
     def _start_after_open(self) -> None:
         """カメラを開いた直後の設定に合わせて受信方式を選ぶ。"""
@@ -349,7 +363,9 @@ class MyVideoCapture:
 
         Raises:
             FileNotFoundError: 設定ファイルが見つからなかった場合。
-            RuntimeError: カメラの設定画面が開いている場合。
+            CameraConfigError: 設定ファイルを読み取れないか、形式が不正な場合。
+            CameraConnectionError: 設定に記録されたカメラが見つからないか、接続が失われた場合。
+            CameraStateError: カメラの設定画面が開いている場合。
             CameraError: カメラの設定復元やストリーム開始に失敗した場合。
         """
         config_path = Path(config_file_path)
@@ -367,7 +383,7 @@ class MyVideoCapture:
                 self._open_config(config_path, config)
                 self._start_after_open()
                 self._remember_camera_state()
-            except (FileNotFoundError, ic4.IC4Exception) as load_error:
+            except (FileNotFoundError, CameraConfigError, ic4.IC4Exception) as load_error:
                 self._close_device()
                 self._software_flip_axes = previous_axes
                 self._software_trigger = previous_trigger
@@ -380,8 +396,12 @@ class MyVideoCapture:
                         # 設定変更による切断では、SDK の切断通知が届かないことがある。
                         if self._reconnect_event is not None:
                             self._reconnect_event.set()
+                        if isinstance(load_error, (FileNotFoundError, CameraConfigError)):
+                            # 元の撮影状態にも戻れなければ、読み取りだけの失敗として扱えない。
+                            raise
                         raise load_error from restore_error
                 raise
+            self._released = False
 
     @_translate_camera_errors
     def set_software_trigger(self, enabled: bool) -> None:
@@ -392,8 +412,8 @@ class MyVideoCapture:
 
         Raises:
             TypeError: enabled が bool 以外の場合。
-            RuntimeError: カメラの設定画面が開いている場合。
-            ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
+            CameraStateError: カメラが解放済みか、設定画面が開いている場合。
+            CameraConnectionError: カメラが未接続か、設定変更中に接続が失われた場合。
             CameraError: トリガーの設定、撮影の停止・再開、状態保存に失敗した場合。
         """
         if not isinstance(enabled, bool):
@@ -407,16 +427,17 @@ class MyVideoCapture:
         """画像の到着を待たずに、接続中のカメラにトリガーを発行する。
 
         Raises:
-            RuntimeError: トリガーが無効、または設定画面が開いている場合。
-            ConnectionError: 撮影中のカメラに接続できない場合。
+            CameraStateError: 解放済み、設定画面の表示中、トリガー無効、または撮影停止中の場合。
+            CameraConnectionError: カメラに接続されていない場合。
             CameraError: コマンドの実行に失敗した場合。
         """
         with self._lock:
             self._check_dialog_closed()
+            self._check_connected()
             if not self._software_trigger:
-                raise RuntimeError("先に set_software_trigger(True) を呼び出してください。")
-            if self._sink is None or not self.is_connected:
-                raise ConnectionError("カメラが撮影中ではありません。")
+                raise CameraStateError("先に set_software_trigger(True) を呼び出してください。")
+            if self._sink is None or not self._grabber.is_streaming:
+                raise CameraStateError("カメラが撮影中ではありません。")
             self._grabber.device_property_map.execute_command(ic4.PropId.TRIGGER_SOFTWARE)
 
     @_translate_camera_errors
@@ -435,9 +456,9 @@ class MyVideoCapture:
 
         Raises:
             ValueError: 範囲、刻み幅、整数値、選択肢、文字列長、出力形式などの制約に合わない場合。
-            RuntimeError: カメラの設定画面が開いている場合。
             TypeError: 指定した値の型がプロパティに合わない場合。
-            ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
+            CameraStateError: カメラが解放済みか、設定画面が開いている場合。
+            CameraConnectionError: カメラが未接続か、設定変更中に接続が失われた場合。
             CameraError: プロパティの取得・設定、撮影の停止・再開、状態保存に失敗した場合。
         """
         with self._camera_setting_change(name, restart_stream=restart_stream):
@@ -456,9 +477,12 @@ class MyVideoCapture:
             自動調整との対応が定義された項目は auto に現在の状態を返す。未対応なら None。
 
         Raises:
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みの場合。
             CameraError: 指定したプロパティが見つからないか、情報を取得できない場合。
         """
         with self._lock:
+            self._check_connected()
             return _properties.get_property_info(self._grabber.device_property_map, name)
 
     @_translate_camera_errors
@@ -469,12 +493,12 @@ class MyVideoCapture:
             read() で NumPy 配列として取得できる形式名のタプル。
 
         Raises:
-            ConnectionError: カメラに接続されていない場合。
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みの場合。
             CameraError: 入力形式や変換可能な形式を取得できなかった場合。
         """
         with self._lock:
-            if not self.is_connected:
-                raise ConnectionError("カメラに接続されていません。")
+            self._check_connected()
             return self._available_output_formats(_image.source_format(self._grabber.device_property_map))
 
     def _available_output_formats(self, source: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
@@ -502,14 +526,13 @@ class MyVideoCapture:
 
         Raises:
             ValueError: 現在の入力で選べない形式を指定した場合。
-            RuntimeError: カメラの設定画面が開いている場合。
-            ConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みか、設定画面が開いている場合。
+            CameraConnectionError: カメラに接続されていない場合。
             CameraError: カメラの入力を指定形式に変換できない場合など。
         """
         with self._lock:
             self._check_dialog_closed()
-            if not self.is_connected:
-                raise ConnectionError("カメラに接続されていません。")
+            self._check_connected()
             available = self._available_output_formats(_image.source_format(self._grabber.device_property_map))
             if pixel_format not in available:
                 raise ValueError(f"現在の入力で選べる出力形式は {', '.join(available)} です。")
@@ -544,8 +567,8 @@ class MyVideoCapture:
 
         Raises:
             TypeError: 軸の指定が bool または None 以外の場合。
-            RuntimeError: カメラの設定画面が開いている場合。
-            ConnectionError: 反転設定の変更後に接続が失われた場合。
+            CameraStateError: カメラが解放済みか、設定画面が開いている場合。
+            CameraConnectionError: カメラが未接続か、設定変更中に接続が失われた場合。
             CameraError: デバイスへのアクセスやストリームの再開などに失敗した場合。
         """
         axes = {ic4.PropId.REVERSE_X: horizontal, ic4.PropId.REVERSE_Y: vertical}
@@ -576,22 +599,21 @@ class MyVideoCapture:
             blocking: False は別スレッドで表示し、呼び出し元のプレビューを継続する。
 
         Raises:
-            ConnectionError: カメラが未接続または解放済みの場合。
-            RuntimeError: カメラの設定画面が既に開いている場合。
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みか、設定画面が既に開いている場合。
             CameraError: 接続中のカメラで設定画面の表示に失敗した場合。
         """
         with self._lock:
             self._check_dialog_closed()
-            if not self.is_connected:
-                raise ConnectionError("カメラに接続されていません。")
+            self._check_connected()
             self._dialog_open = True
 
             if not blocking:
                 try:
                     Thread(target=self._run_property_dialog, daemon=True).start()
-                except RuntimeError:
+                except RuntimeError as error:
                     self._dialog_open = False
-                    raise
+                    raise CameraError(str(error)) from error
                 return
         self._run_property_dialog()
 
@@ -611,8 +633,7 @@ class MyVideoCapture:
             with self._lock:
                 self._dialog_open = False
                 try:
-                    if self._close_after_dialog:
-                        self._close_after_dialog = False
+                    if self._released:
                         self._close_device()
                     elif dialog_closed and self.is_connected:
                         try:
@@ -634,12 +655,12 @@ class MyVideoCapture:
             カテゴリーを除いた、現在利用できるプロパティ名のリスト。
 
         Raises:
-            ConnectionError: カメラが未接続または解放済みの場合。
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みの場合。
             CameraError: 接続中のカメラでプロパティの列挙に失敗した場合。
         """
         with self._lock:
-            if self._close_after_dialog or not self.is_connected:
-                raise ConnectionError("カメラに接続されていません。")
+            self._check_connected()
             return [
                 prop.name for prop in self._grabber.device_property_map.all
                 if prop.is_available and prop.type != ic4.PropertyType.CATEGORY
@@ -677,10 +698,17 @@ class MyVideoCapture:
                     return None
                 raise
 
+    def _check_connected(self) -> None:
+        """明示的な解放と、再接続できる可能性がある切断を区別する。"""
+        if self._released:
+            raise CameraStateError("カメラは解放済みです。")
+        if not self.is_connected:
+            raise CameraConnectionError("カメラに接続されていません。")
+
     def _check_dialog_closed(self) -> None:
         """ネイティブの設定画面が使用中のデバイスを変更する処理を防ぐ。"""
         if self._dialog_open:
-            raise RuntimeError("カメラの設定画面を閉じてから操作してください。")
+            raise CameraStateError("カメラの設定画面を閉じてから操作してください。")
 
     def _wait_for_stream(
         self, reconnect_event: Event, deadline: Optional[float]
@@ -713,6 +741,7 @@ class MyVideoCapture:
         """設定変更中の排他制御と撮影の再開、再接続用の状態保存を行う。"""
         with self._lock:
             self._check_dialog_closed()
+            self._check_connected()
             # 入力形式は実際に変換できた時点で確定する。露光などは一時的な切断時も変更を維持する。
             save_after_restart = restart_stream and setting == ic4.PropId.PIXEL_FORMAT
             if restart_stream:
@@ -742,7 +771,7 @@ class MyVideoCapture:
                             self._reconnect_event.set()
 
             if restart_stream and self._sink is None:
-                raise ConnectionError(f"{setting}の変更後にカメラとの接続が切断されました。")
+                raise CameraConnectionError(f"{setting}の変更後にカメラとの接続が切断されました。")
             if save_after_restart:
                 self._remember_camera_state()
 
@@ -778,8 +807,14 @@ class MyVideoCapture:
 
         self._device_lost_token = self._grabber.event_add_device_lost(notify)
         if reconnect_event is not None:
+            try:
+                Thread(target=self._wait_for_reconnect, args=(ref(self), reconnect_event), daemon=True).start()
+            except RuntimeError as error:
+                # 解放後の load_properties() でも、次回は通知と待機を登録し直せるようにする。
+                self._grabber.event_remove_device_lost(self._device_lost_token)
+                self._device_lost_token = None
+                raise CameraError(str(error)) from error
             self._reconnect_event = reconnect_event
-            Thread(target=self._wait_for_reconnect, args=(ref(self), reconnect_event), daemon=True).start()
 
     def _remember_camera_state(self) -> None:
         """再接続時に復元する設定と対象の個体を記録する。"""
@@ -845,6 +880,7 @@ class MyVideoCapture:
 
     def _release_resources(self) -> None:
         """通知登録を解除し、カメラを閉じる。"""
+        self._released = True
         with self._stream_changed:
             reconnect_event = self._reconnect_event
             self._reconnect_event = None
@@ -859,9 +895,7 @@ class MyVideoCapture:
                 self._grabber.event_remove_device_lost(self._device_lost_token)
                 self._device_lost_token = None
         finally:
-            if self._dialog_open:
-                self._close_after_dialog = True
-            else:
+            if not self._dialog_open:
                 self._close_device()
 
     def _close_device(self) -> None:

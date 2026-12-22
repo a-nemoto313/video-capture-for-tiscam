@@ -26,6 +26,8 @@ uv pip install numpy git+https://github.com/a-nemoto313/video-capture-for-tiscam
 
 使い方は[旧版の README](https://github.com/a-nemoto313/video-capture-for-tiscam/blob/v1.2.0/README.md)を参照してください。
 
+`v1.2.0` の XML 設定ファイルは IC4 では読み込めません。IC4 を使う場合は、[クイックスタート](#クイックスタート)の手順で設定を JSON に保存してください。
+
 ## クイックスタート
 
 通常は、使用するカメラの設定ファイルを指定して起動します。次の例は、保存済みの `camera.json` に記録されたカメラを開き、撮影設定と画像の向きを復元します。
@@ -68,7 +70,7 @@ with MyVideoCapture() as cap:
     cap.save_properties("camera.json")
 ```
 
-設定ファイルなしで起動したときにカメラが見つからなければ `ConnectionError` になります。
+設定ファイルの指定にかかわらず、対象のカメラが見つからなければ `CameraConnectionError` になります。
 
 OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるように、上の例のように `timeout_ms` を指定してください。`auto_reconnect=True` で既定の `read()` を使うと、切断中も復帰まで無期限に待機します。
 
@@ -76,25 +78,66 @@ OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるよう
 
 ## エラー処理
 
-カメラの初期化、設定、画像取得などで SDK が報告したエラーは `CameraError` で捕捉できます。呼び出し側で `imagingcontrol4` をインポートする必要はありません。
+カメラ固有の例外は `except CameraError` でまとめて捕捉できます。呼び出し側で `imagingcontrol4` をインポートする必要はありません。
+
+接続や操作状態に応じて処理を分ける場合は、`CameraError` の派生クラスを先に捕捉します。
+
+| 例外 | 発生する状況の例 |
+| --- | --- |
+| `CameraConfigError` | 設定ファイルの読み取り失敗、JSON・Base64・反転設定の形式不正 |
+| `CameraConnectionError` | 対象のカメラが見つからない、設定変更中に接続が失われた |
+| `CameraStateError` | 解放後の設定変更、設定画面の二重表示、ソフトウェアトリガーが無効な状態での `software_trigger()` |
+| `CameraError` | SDK の初期化失敗、カメラによる設定の拒否、設定の一部しか復元できなかった場合 |
 
 ```python
-from my_video_capture import CameraError, MyVideoCapture
+from my_video_capture import CameraConfigError, CameraConnectionError, CameraError, CameraStateError, MyVideoCapture
 
 try:
     with MyVideoCapture("camera.json") as cap:
         ok, frame = cap.read(timeout_ms=1000)
+        if not ok and not cap.is_connected:
+            print("画像の取得中にカメラが切断されました。")
 except FileNotFoundError:
     print("設定ファイルが見つかりません。")
+except CameraConfigError as error:
+    print(f"設定ファイルを確認してください。{error}")
+except CameraConnectionError:
+    print("カメラの接続を確認してください。")
+except CameraStateError as error:
+    print(f"現在は操作できません: {error}")
 except CameraError as error:
     print(f"カメラエラー: {error}")
 ```
 
-`read()` のタイムアウトは従来どおり `(False, None)` を返します。引数の型や値の誤りは `TypeError` や `ValueError`、設定ファイルを指定せずに起動してカメラが見つからない場合は `ConnectionError` になります。
+`read()` はタイムアウトや切断で画像を取得できなかった場合に `(False, None)` を返します。切断は `cap.is_connected` または[切断通知](#切断通知)で確認してください。[自動再接続](#自動再接続)が有効な場合は、指定した時間内に撮影が再開して画像が届けば取得できます。
 
-SDK の初期化に必要な DLL が見つからない場合は `CameraError`、指定した設定ファイルが見つからない場合は `FileNotFoundError` が発生します。設定変更とその後の撮影再開が両方失敗した場合は、設定変更時の例外を呼び出し元に返し、撮影再開時の例外をログに記録します。
+引数の型や値の誤りは `TypeError` や `ValueError`、指定した設定ファイルが見つからない場合は `FileNotFoundError` が発生します。SDK の初期化に必要な DLL が見つからない場合は `CameraError` です。
 
-以前のコードで `IC4Exception` をインポートして捕捉している場合は、インポートと `except` の両方を `CameraError` に変更してください。診断時には `error.__cause__` から元の例外を確認できます。
+SDK の例外を変換した場合は `error.__cause__` から元の例外を確認できます。設定変更とその後の撮影再開が両方失敗した場合は、設定変更時の例外を呼び出し元に返し、撮影再開時の例外をログに記録します。
+
+### 設定ファイルなしで起動し直す（1台での検証専用）
+
+**この例は、対象カメラを1台だけ接続した検証時に限って使用してください。** `MyVideoCapture()` は最初に検出したカメラを開くため、複数台を接続していると別のカメラが選ばれる可能性があります。
+
+ライブラリは設定ファイルの読み込みに失敗しても自動で再試行しません。次の例では、ファイルの未作成、読み取り失敗、形式不正の場合に限り、呼び出し側で警告を記録して設定ファイルなしで起動し直します。
+
+```python
+import logging
+
+from my_video_capture import CameraConfigError, MyVideoCapture
+
+try:
+    cap = MyVideoCapture("camera.json")
+except (FileNotFoundError, CameraConfigError) as error:
+    # 最初に検出したカメラを開くため、対象カメラを1台だけ接続した検証時に限る。
+    logging.warning("設定ファイルを使わずに起動します。%s", error)
+    cap = MyVideoCapture()
+
+with cap:
+    ok, frame = cap.read(timeout_ms=1000)
+```
+
+撮影条件が判定結果に影響する場合は、1台での検証でも設定ファイルなしでの再試行を避けてください。上の例では、未接続や設定の適用途中の失敗、撮影開始の失敗はそのまま呼び出し元に伝わります。
 
 ## 複数カメラのソフトウェアトリガー撮影
 
@@ -191,13 +234,13 @@ print(gain["value"], gain["auto"])
 ```
 
 - `ExposureTime` は設定・取得ともに **マイクロ秒（µs）** です。現在値、最小値、最大値、刻み幅はすべて同じ単位です。DirectShow の `Exposure` が秒単位の機種でも、`ExposureTime` を指定すると自動で換算します。
-- `set_exposure_ms()`、`get_exposure_ms()`、`set_gain()`、`get_gain()` は廃止しました。以前の露光設定値は 1000 倍して指定してください。取得した露光時間を ms で使う場合は `exposure["value"] / 1000` で換算できます。
+- 取得した露光時間をミリ秒（ms）で使う場合は `exposure["value"] / 1000` で換算できます。
 - `Gain` は、dB などカメラが公開する単位で指定します。
 - 既定では、トリガーの受信方式が変わる場合を除き、撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
 - その他のプロパティはカメラが公開する名前、単位、範囲、列挙型の選択肢に従います。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。
-- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続または解放後の呼び出しは `ConnectionError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
+- `cap.show_property_dialog()` で Windows の IC4 設定画面を開き、`cap.list_available_properties()` で利用可能な項目名を文字列のリストとして取得できます。未接続時は `CameraConnectionError`、`release()` 後は `CameraStateError` になります。画面の表示中に切断した場合は、画面を閉じてからデバイスを開き直します。
 - `cap.set_flip(horizontal=True, vertical=True)` で左右・上下を反転して画像を 180 度回転します。`cap.set_flip(horizontal=False, vertical=False)` で両方を解除します。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。変更時は撮影を一時停止し、設定後に再開します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。
-- プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `RuntimeError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
+- プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `CameraStateError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
 - `cap.get_property_info(name)` は、現在値 `value`、型 `type`、範囲 `minimum`・`maximum`、刻み幅 `increment`、列挙型の選択肢 `choices`、現在書き込めないことを示す `read_only` を持つ辞書を返します。該当しない値や範囲は `None` です。
 
 `set_property()` で値の型が合わない場合は `TypeError`、範囲・刻み幅・選択肢・文字列長などの制約に合わない場合は `ValueError` が発生します。
@@ -239,14 +282,14 @@ print(gain["value"], gain["auto"])
 
 対応機種では `OffsetAutoCenter` も保存します。`On` なら復元時の解像度に合わせて撮影範囲を中央に配置し、`Off` なら手動で設定した `OffsetX` と `OffsetY` を復元します。これらの項目を含まない既存の JSON から保存時の位置は復元できないため、必要な位置に設定してから保存し直してください。
 
-`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `CameraError` になります。
+`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と IC4 のデバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能や形式不正の場合は `CameraConfigError`、記録されたカメラが見つからない場合は `CameraConnectionError` になります。`release()` 後も `load_properties()` でカメラを開き直せます。
 
-IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意してください。複数台が登録されたファイルは、起動時も再読み込み時も `CameraError` になります。
+`load_properties()` は、撮影を止める前に JSON や反転設定の形式を検証します。カメラを閉じた後に SDK が設定の読み取りに失敗した場合は、元の撮影状態への復元を試みます。復元にも失敗した場合は、復元時の例外を呼び出し元に伝えます。
+
+IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意してください。複数台が登録されたファイルは、起動時も再読み込み時も `CameraConfigError` になります。
 接続中のカメラの一意名と `devices` 内の `name` を照合し、一致するカメラが 1 台のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。
 
 読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_properties()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
-
-IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。
 
 ## LICENSE
 Copyright (C) 2022, サイトー株式会社, all rights reserved.
