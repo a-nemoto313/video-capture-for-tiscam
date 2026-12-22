@@ -106,7 +106,8 @@ def get_property_info(properties: ic4.PropertyMap, name: str) -> Dict[str, Any]:
         name: 取得するプロパティ名。
 
     Returns:
-        type、value、read_only、minimum、maximum、increment、choices を含む辞書。
+        type、value、unit、read_only、minimum、maximum、increment、choices を含む辞書。
+        unit はマイクロ秒を "µs" に統一し、その他はカメラの単位を返す。単位がなければ None。
         該当しない範囲、刻み幅、選択肢は None。read_only は読み取り専用またはロック中を示す。
         自動調整との対応が定義された項目は auto も持ち、利用可能な自動調整がなければ None。
 
@@ -119,11 +120,14 @@ def get_property_info(properties: ic4.PropertyMap, name: str) -> Dict[str, Any]:
     else:
         prop, native_scale = properties.find(name), 1
     info: Dict[str, Any] = {
+        "unit": None,
         "read_only": prop.is_readonly or prop.is_locked,
         "minimum": None, "maximum": None, "increment": None, "choices": None,
     }
     if isinstance(prop, (ic4.PropFloat, ic4.PropInteger)):
         info.update(_numeric_info(prop, native_scale))
+        unit = "µs" if name == ic4.PropId.EXPOSURE_TIME else prop.unit
+        info["unit"] = "µs" if unit in ("us", "μs") else (unit or None)
     else:
         info["type"] = prop.type.name.lower()
         info["value"] = getattr(prop, "value", None)

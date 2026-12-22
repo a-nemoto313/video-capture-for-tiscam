@@ -242,6 +242,7 @@ print(gain["value"], gain["auto"])
 - `cap.set_flip(horizontal=True, vertical=True)` で左右・上下を反転して画像を 180 度回転します。`cap.set_flip(horizontal=False, vertical=False)` で両方を解除します。`cap.set_flip(vertical=False)` のように片方だけ指定すると、もう一方の設定を保持します。変更時は撮影を一時停止し、設定後に再開します。各軸でカメラ側の `ReverseX`・`ReverseY` を優先し、未対応の軸は `read()` で反転します。
 - プレビューのキー操作から設定画面を開くときは `cap.show_property_dialog(blocking=False)` を使います。呼び出し元はフレーム取得と表示を続けられます。既定の `blocking=True` は画面を閉じるまで待ちます。表示中の再表示、設定変更、設定の読み込みは `CameraStateError` になります。終了時に自動再接続用の状態を更新します。非同期表示開始後の例外はダイアログスレッドで報告されます。
 - `cap.get_property_info(name)` は、現在値 `value`、型 `type`、範囲 `minimum`・`maximum`、刻み幅 `increment`、列挙型の選択肢 `choices`、現在書き込めないことを示す `read_only` を持つ辞書を返します。該当しない値や範囲は `None` です。
+- 戻り値の `unit` は現在値・範囲・刻み幅に共通の単位です。`ExposureTime` を含め、マイクロ秒はすべて `"µs"` に統一します。その他の単位はカメラの表記をそのまま返します。単位が空の場合や数値以外の項目では `None` です。
 
 `set_property()` で値の型が合わない場合は `TypeError`、範囲・刻み幅・選択肢・文字列長などの制約に合わない場合は `ValueError` が発生します。
 

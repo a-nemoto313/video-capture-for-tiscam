@@ -598,7 +598,8 @@ class MyVideoCapture:
 
         Returns:
             型、現在値、書き込み制限、数値の範囲と刻み幅、列挙型の選択肢を持つ辞書。
-            該当しない範囲や選択肢は None。ExposureTime の数値はすべてマイクロ秒（µs）。
+            unit は ExposureTime を含むマイクロ秒の項目では "µs"、その他はカメラが公開する単位。
+            該当しない単位、範囲、選択肢は None。
             自動調整との対応が定義された項目は auto に現在の状態を返す。未対応なら None。
 
         Raises:
