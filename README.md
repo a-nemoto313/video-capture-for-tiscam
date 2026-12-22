@@ -74,6 +74,26 @@ OpenCV の表示ループでは、`cv2.waitKey()` を定期的に呼べるよう
 
 `read()` が失敗したときに `cap.is_connected` が `False` なら、切断などでカメラにアクセスできない状態です。カメラの接続状態は撮影停止中も確認できます。
 
+## エラー処理
+
+カメラの初期化、設定、画像取得などで SDK が報告したエラーは `CameraError` で捕捉できます。呼び出し側で `imagingcontrol4` をインポートする必要はありません。
+
+```python
+from my_video_capture import CameraError, MyVideoCapture
+
+try:
+    with MyVideoCapture("camera.json") as cap:
+        ok, frame = cap.read(timeout_ms=1000)
+except FileNotFoundError:
+    print("設定ファイルが見つかりません。")
+except CameraError as error:
+    print(f"カメラエラー: {error}")
+```
+
+`read()` のタイムアウトは従来どおり `(False, None)` を返します。引数の型や値の誤りは `TypeError` や `ValueError`、設定ファイルを指定せずに起動してカメラが見つからない場合は `ConnectionError` になります。
+
+以前のコードで `IC4Exception` をインポートして捕捉している場合は、インポートと `except` の両方を `CameraError` に変更してください。診断時には `error.__cause__` から元の例外を確認できます。
+
 ## 複数カメラのソフトウェアトリガー撮影
 
 各カメラを一度だけトリガー待ちに設定し、全台に発行してから画像を読み出します。先に届いた画像はカメラごとのキューに保持されます。
@@ -183,11 +203,11 @@ print(gain["value"], gain["auto"])
 
 真偽値には `True` または `False`、列挙型には利用可能な選択肢名または表示名を指定します。IC4 が真偽値から選択肢を一意に決められる列挙型には `bool` も指定できます。`PixelFormat` は数値コードでも指定できます。
 
-IC4 が設定を拒否した場合は、露光時間やゲインを含むすべての項目で `ic4.IC4Exception` がそのまま呼び出し元に伝わります。
+カメラが設定を拒否した場合は、露光時間やゲインを含むすべての項目で `CameraError` が発生します。
 
 画像の向きは `set_rotation(0)` または `set_rotation(180)` で指定してください。`set_property()` で `ReverseX`・`ReverseY` を直接変更すると、ソフトウェア反転が有効な軸では、指定した値と取得画像の反転方向が一致しない場合があります。
 
-`get_property_info()` の `type` は数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `ic4.IC4Exception` が発生する場合があります。
+`get_property_info()` の `type` は数値型を `"int"`・`"float"` で返し、その他の型を IC4 の型名の小文字（例：`"boolean"`、`"enumeration"`）で返します。利用できないプロパティの値を読み出すと `CameraError` が発生する場合があります。
 
 ### 自動調整
 
@@ -214,10 +234,9 @@ IC4 が設定を拒否した場合は、露光時間やゲインを含むすべ�
 
 対応機種では `OffsetAutoCenter` も保存します。`On` なら復元時の解像度に合わせて撮影範囲を中央に配置し、`Off` なら手動で設定した `OffsetX` と `OffsetY` を復元します。これらの項目を含まない既存の JSON から保存時の位置は復元できないため、必要な位置に設定してから保存し直してください。
 
-`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `ic4.IC4Exception` になります。
-`from my_video_capture import IC4Exception` で例外クラスをインポートし、`except IC4Exception:` で捕捉できます。
+`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能、形式不正、記録されたカメラが未接続の場合は `CameraError` になります。
 
-IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意してください。複数台が登録されたファイルは、起動時も再読み込み時も `IC4Exception`（`InvalidParamVal`）になります。
+IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意してください。複数台が登録されたファイルは、起動時も再読み込み時も `CameraError` になります。
 接続中のカメラの一意名と `devices` 内の `name` を照合し、一致するカメラが 1 台のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。
 
 読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_properties()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
