@@ -46,8 +46,15 @@ def _init_library() -> None:
     with _library_lock:
         try:
             ic4.Library.get_version_info(ic4.VersionInfoFlags.IC4)
+            return
         except RuntimeError:
+            # 未初期化時の例外は、初期化そのものの失敗と区別する。
+            pass
+
+        try:
             ic4.Library.init()
+        except (RuntimeError, FileNotFoundError) as error:
+            raise CameraError(str(error)) from error
 
 
 class MyVideoCapture:
@@ -101,6 +108,7 @@ class MyVideoCapture:
         self._device_lost_token: Optional[ic4.Grabber.DeviceLostNotificationToken] = None
         self._auto_reconnect = auto_reconnect
         self._reconnect_event: Optional[Event] = None
+        self._reconnect_generation = 0
         # 同じ個体に設定を復元するため、一意名とデバイス状態を組で保持する。
         self._reconnect_state: Optional[Tuple[str, bytearray]] = None
         self._dialog_open = False
@@ -166,21 +174,22 @@ class MyVideoCapture:
             raise ValueError("タイムアウトは -1 または 0 以上の整数で指定してください。")
 
         reconnect_event = self._reconnect_event
-        sink = self._sink
         if reconnect_event is None:
-            return self._read_frame(sink, timeout_ms)
+            return self._read_frame(self._sink, timeout_ms)
 
         deadline = None if timeout_ms == -1 else monotonic() + timeout_ms / 1000
         while reconnect_event is self._reconnect_event:
-            if sink is None or not self.is_connected:
-                sink = self._wait_for_stream(reconnect_event, deadline)
-                if sink is None:
-                    break
+            stream = self._wait_for_stream(reconnect_event, deadline)
+            if stream is None:
+                break
+            sink, generation = stream
             wait_ms = -1 if deadline is None else max(0, ceil((deadline - monotonic()) * 1000))
             result = self._read_frame(sink, wait_ms)
-            if result[0] or self.is_connected or (deadline is not None and monotonic() >= deadline):
+            if result[0] or (deadline is not None and monotonic() >= deadline):
                 return result
-            sink = None
+            # 旧ストリームの中断を受け取る前に再接続が完了している場合も、新しい画像を待つ。
+            if self.is_connected and generation == self._reconnect_generation:
+                return result
         return False, None
 
     def _read_frame(self, sink: Optional[_stream._Sink], timeout_ms: int) -> _ReadResult:
@@ -281,6 +290,18 @@ class MyVideoCapture:
         self._software_trigger = _properties.detect_software_trigger(self._grabber.device_property_map)
         self._start_stream()
 
+    def _update_trigger_mode(self) -> bool:
+        """受信方式が変わった場合は旧ストリームを停止し、再開が必要なことを返す。"""
+        enabled = _properties.detect_software_trigger(self._grabber.device_property_map)
+        if enabled == self._software_trigger:
+            return False
+        # restart_stream=True の場合は書き込み前に停止済み。
+        if self._sink is not None and self._grabber.is_streaming:
+            self._grabber.stream_stop()
+        self._sink = None
+        self._software_trigger = enabled
+        return True
+
     @_translate_camera_errors
     def load_properties(self, config_file_path: _Path) -> None:
         """設定 JSON に記録されたカメラを開き、撮影設定を適用する。
@@ -366,17 +387,17 @@ class MyVideoCapture:
                 数値は int または float、真偽値は bool、文字列と列挙型の選択肢は str で指定する。
                 IC4 が真偽値に対応付けられる列挙型には bool、PixelFormat には数値コードも指定できる。
             restart_stream: True なら撮影を停止してから設定し、新しいストリームで再開する。
-                既定は撮影を継続する。
+                既定でも TriggerMode・TriggerSource の変更で受信方式が変わるときは撮影を再開する。
 
         Raises:
-            ValueError: 範囲、刻み幅、整数値、選択肢、文字列長などの制約に合わない場合。
+            ValueError: 範囲、刻み幅、整数値、選択肢、文字列長、出力形式などの制約に合わない場合。
             RuntimeError: カメラの設定画面が開いている場合。
             TypeError: 指定した値の型がプロパティに合わない場合。
             ConnectionError: 設定変更後に切断され、撮影を再開できない場合。
             CameraError: プロパティの取得・設定、撮影の停止・再開、状態保存に失敗した場合。
         """
         with self._camera_setting_change(name, restart_stream=restart_stream):
-            _properties.set_property(self._grabber.device_property_map, name, value)
+            _properties.set_property(self._grabber.device_property_map, name, value, self._output_format)
 
     @_translate_camera_errors
     def get_property_info(self, name: str) -> Dict[str, Any]:
@@ -532,12 +553,7 @@ class MyVideoCapture:
                         self._close_device()
                     elif dialog_closed and self.is_connected:
                         try:
-                            enabled = _properties.detect_software_trigger(self._grabber.device_property_map)
-                            if enabled != self._software_trigger:
-                                if self._grabber.is_streaming:
-                                    self._grabber.stream_stop()
-                                self._sink = None
-                                self._software_trigger = enabled
+                            if self._update_trigger_mode():
                                 self._start_stream()
                             self._remember_camera_state()
                         except ic4.IC4Exception:
@@ -549,8 +565,15 @@ class MyVideoCapture:
 
     @_translate_camera_errors
     def list_available_properties(self) -> List[str]:
-        """カメラが公開している利用可能なプロパティの名前を返す。"""
+        """カメラが公開している利用可能なプロパティの名前を返す。
+
+        Raises:
+            ConnectionError: カメラが未接続または解放済みの場合。
+            CameraError: 接続中のカメラでプロパティの列挙に失敗した場合。
+        """
         with self._lock:
+            if self._close_after_dialog or not self.is_connected:
+                raise ConnectionError("カメラに接続されていません。")
             return [
                 prop.name for prop in self._grabber.device_property_map.all
                 if prop.is_available and prop.type != ic4.PropertyType.CATEGORY
@@ -593,7 +616,9 @@ class MyVideoCapture:
         if self._dialog_open:
             raise RuntimeError("カメラの設定画面を閉じてから操作してください。")
 
-    def _wait_for_stream(self, reconnect_event: Event, deadline: Optional[float]) -> Optional[_stream._Sink]:
+    def _wait_for_stream(
+        self, reconnect_event: Event, deadline: Optional[float]
+    ) -> Optional[Tuple[_stream._Sink, int]]:
         """自動再接続でストリームが準備されるまで待つ。
 
         Args:
@@ -601,12 +626,14 @@ class MyVideoCapture:
             deadline: monotonic() と同じ時計で表した期限（秒）。None は無期限。
 
         Returns:
-            再開したストリーム。期限切れ、解放、または復元する状態がない場合は None。
+            ストリームと再接続の世代。期限切れ、解放、または復元する状態がない場合は None。
         """
         with self._stream_changed:
             while reconnect_event is self._reconnect_event:
-                if self._sink is not None and self.is_connected:
-                    return self._sink
+                generation = self._reconnect_generation
+                sink = self._sink
+                if sink is not None and self.is_connected:
+                    return sink, generation
                 if self._reconnect_state is None:
                     break
                 remaining = None if deadline is None else deadline - monotonic()
@@ -616,30 +643,42 @@ class MyVideoCapture:
         return None
 
     @contextmanager
-    def _camera_setting_change(self, label: str, *, restart_stream: bool) -> Iterator[None]:
+    def _camera_setting_change(self, setting: str, *, restart_stream: bool) -> Iterator[None]:
         """設定変更中の排他制御と撮影の再開、再接続用の状態保存を行う。"""
         with self._lock:
             self._check_dialog_closed()
+            # 入力形式は実際に変換できた時点で確定する。露光などは一時的な切断時も変更を維持する。
+            save_after_restart = restart_stream and setting == ic4.PropId.PIXEL_FORMAT
             if restart_stream:
                 if self._grabber.is_streaming:
                     self._grabber.stream_stop()
                 # 変更前から待機していた read() に古いストリームの画像を返させない。
                 self._sink = None
+            change_succeeded = False
             try:
                 yield
-                self._remember_camera_state()
+                if setting in (ic4.PropId.TRIGGER_MODE, ic4.PropId.TRIGGER_SOURCE) and self._update_trigger_mode():
+                    restart_stream = True
+                if not save_after_restart:
+                    self._remember_camera_state()
+                change_succeeded = True
             finally:
                 if restart_stream:
                     try:
                         if self.is_connected:
                             self._start_stream()
+                    except Exception:
+                        if change_succeeded:
+                            raise
+                        _logger.exception("%sの変更に失敗した後、撮影も再開できませんでした。", setting)
                     finally:
-                        # 再開時の例外でも、元のエラーを保ったまま復旧処理を起こす。
                         if self._sink is None and self._reconnect_event is not None:
                             self._reconnect_event.set()
 
             if restart_stream and self._sink is None:
-                raise ConnectionError(f"{label}の変更後にカメラとの接続が切断されました。")
+                raise ConnectionError(f"{setting}の変更後にカメラとの接続が切断されました。")
+            if save_after_restart:
+                self._remember_camera_state()
 
     def _start_stream(self, requested: Optional[ic4.PixelFormat] = None) -> None:
         """指定形式で撮影を開始し、必要に応じてモノクロ入力を Mono8 経由で BGR 化する。"""
@@ -721,6 +760,8 @@ class MyVideoCapture:
         if not any(device.unique_name == device_name for device in ic4.DeviceEnum.devices()):
             return False
 
+        # デバイスを開くとストリームの準備前でも is_connected が True になる。
+        self._reconnect_generation += 1
         try:
             self._grabber.device_open_from_state(state)
             if self._grabber.device_info.unique_name != device_name:

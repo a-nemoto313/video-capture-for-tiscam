@@ -55,6 +55,9 @@ class MyVideoCaptureTest(unittest.TestCase):
             SimpleNamespace(name="On", display_name="On", is_available=True),
             SimpleNamespace(name="Unavailable", display_name="Unavailable", is_available=False),
         ])
+        self.nodes["PixelFormat"] = Mock(spec=ic4.PropEnumeration, entries=[
+            SimpleNamespace(name="Mono8", display_name="Mono 8", value=ic4.PixelFormat.Mono8.value, is_available=True),
+        ])
         self._add_auto("ExposureAuto", "Continuous")
         self._add_auto("GainAuto", "Continuous")
         self.properties.find.side_effect = self._find_property
@@ -65,7 +68,7 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.transforms = patches.enter_context(patch.object(
             ic4.PixelFormat, "enum_transforms", return_value=[ic4.PixelFormat.Mono8, ic4.PixelFormat.Mono16],
         ))
-        patches.enter_context(patch.object(ic4.Library, "get_version_info"))
+        self.get_version_info = patches.enter_context(patch.object(ic4.Library, "get_version_info"))
         self.devices = patches.enter_context(patch.object(ic4.DeviceEnum, "devices", return_value=[self.device]))
         patches.enter_context(patch.object(ic4, "Grabber", return_value=self.grabber))
         self.snap_sink = patches.enter_context(
@@ -107,6 +110,68 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.grabber.stream_setup.assert_called_with(self.new_sink)
             with self.assertRaises(RuntimeError):
                 cap.software_trigger()
+
+    @patch("my_video_capture._stream._TriggerSink")
+    def test_trigger_mode_property_restarts_once_with_the_matching_sink(self, trigger_sink):
+        values = {"TriggerMode": "Off", "TriggerSource": "Software"}
+        self.properties.get_value_str.side_effect = values.__getitem__
+        self.properties.set_value.side_effect = values.__setitem__
+        with MyVideoCapture() as camera:
+            camera.set_property("TriggerMode", "On", restart_stream=True)
+            self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+            camera.software_trigger()
+            self.properties.execute_command.assert_called_once_with("TriggerSoftware")
+            frame = object()
+            trigger_sink.return_value.snap_single.return_value.numpy_copy.return_value = frame
+            self.assertEqual(camera.read(timeout_ms=100), (True, frame))
+
+            camera.set_property("TriggerMode", "Off", restart_stream=True)
+            self.grabber.stream_setup.assert_called_with(self.new_sink)
+            with self.assertRaises(RuntimeError):
+                camera.software_trigger()
+            self.assertEqual(self.grabber.stream_stop.call_count, 2)
+            self.assertEqual(self.grabber.stream_setup.call_count, 3)
+
+    @patch("my_video_capture._stream._TriggerSink")
+    def test_trigger_source_property_restarts_only_when_the_sink_changes(self, trigger_sink):
+        self.nodes["TriggerSource"] = Mock(spec=ic4.PropEnumeration, entries=[
+            SimpleNamespace(name=value, display_name=value, is_available=True) for value in ("Line0", "Software")
+        ])
+        values = {"TriggerMode": "Off", "TriggerSource": "Software"}
+        self.properties.get_value_str.side_effect = values.__getitem__
+        self.properties.set_value.side_effect = values.__setitem__
+        with MyVideoCapture() as camera:
+            camera.set_property("TriggerSource", "Line0")
+            camera.set_property("TriggerMode", "On")
+            self.grabber.stream_stop.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                camera.software_trigger()
+
+            camera.set_property("TriggerSource", "Software")
+            self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+            camera.software_trigger()
+            camera.set_property("TriggerSource", "Software")
+            self.grabber.stream_stop.assert_called_once_with()
+
+            camera.set_property("TriggerSource", "Line0")
+            self.grabber.stream_setup.assert_called_with(self.new_sink)
+            with self.assertRaises(RuntimeError):
+                camera.software_trigger()
+
+    @patch("my_video_capture._stream._TriggerSink")
+    def test_trigger_mode_property_uses_camera_readback_without_source(self, trigger_sink):
+        self.properties.get_value_str.side_effect = [
+            "Off", "On", ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "TriggerSource"), "Off",
+        ]
+        with MyVideoCapture() as camera:
+            camera.set_property("TriggerMode", True)
+            self.properties.find_command.assert_called_once_with("TriggerSoftware")
+            self.grabber.stream_setup.assert_called_with(trigger_sink.return_value)
+            camera.software_trigger()
+            camera.set_property("TriggerMode", False)
+            self.grabber.stream_setup.assert_called_with(self.new_sink)
+            with self.assertRaises(RuntimeError):
+                camera.software_trigger()
 
     @patch("my_video_capture._stream._TriggerSink")
     def test_trigger_without_source_survives_stream_restart(self, trigger_sink):
@@ -206,6 +271,26 @@ class MyVideoCaptureTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     camera.software_trigger()
 
+    @patch.object(ic4.Library, "init")
+    def test_library_init_errors_preserve_message_and_cause(self, init):
+        self.get_version_info.side_effect = RuntimeError("Library.init was not called")
+        for error in (RuntimeError("ic4_init_library failed"), FileNotFoundError("Unable to find ic4core.dll")):
+            with self.subTest(error=type(error).__name__):
+                init.side_effect = error
+                with self.assertRaises(CameraError) as caught:
+                    MyVideoCapture()
+                self.assertEqual(str(caught.exception), str(error))
+                self.assertIs(caught.exception.__cause__, error)
+        self.devices.assert_not_called()
+
+    @patch.object(ic4.Library, "init")
+    def test_library_init_runs_only_for_the_first_camera(self, init):
+        self.get_version_info.side_effect = [RuntimeError("Library.init was not called"), "IC4"]
+        with MyVideoCapture():
+            init.assert_called_once_with()
+        with MyVideoCapture():
+            init.assert_called_once_with()
+
     def test_open_first_camera(self):
         self.devices.return_value = [self.device, SimpleNamespace(unique_name="camera-b")]
         with MyVideoCapture():
@@ -225,6 +310,47 @@ class MyVideoCaptureTest(unittest.TestCase):
         ]
         with MyVideoCapture() as camera:
             self.assertEqual(camera.list_available_properties(), ["Gain"])
+
+    def test_property_list_rejects_disconnected_and_released_cameras(self):
+        self.grabber.device_close.side_effect = lambda: setattr(self.grabber, "is_device_valid", False)
+        for released in (False, True):
+            with self.subTest(released=released):
+                self.grabber.is_device_valid = True
+                with MyVideoCapture() as camera:
+                    if released:
+                        camera.release()
+                    else:
+                        self.grabber.is_device_valid = False
+                    with patch.object(
+                        type(self.grabber), "device_property_map", new_callable=PropertyMock, create=True
+                    ) as props:
+                        with self.assertRaises(ConnectionError):
+                            camera.list_available_properties()
+                        props.assert_not_called()
+
+    def test_property_list_rejects_release_while_dialog_is_open(self):
+        self.properties.all = []
+
+        def release_during_dialog(*args, **kwargs):
+            camera.release()
+            self.grabber.device_close.assert_not_called()
+            with self.assertRaises(ConnectionError):
+                camera.list_available_properties()
+
+        with MyVideoCapture() as camera, patch.object(ic4, "Dialogs", create=True) as dialogs:
+            dialogs.grabber_device_properties.side_effect = release_during_dialog
+            with patch.object(ic4, "PropertyDialogFlags", create=True):
+                camera.show_property_dialog()
+            self.grabber.device_close.assert_called_once_with()
+
+    def test_property_list_keeps_sdk_error_when_connected(self):
+        error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "enumeration failed")
+        with MyVideoCapture() as camera, patch.object(
+            type(self.properties), "all", new=PropertyMock(side_effect=error), create=True
+        ):
+            with self.assertRaises(CameraError) as caught:
+                camera.list_available_properties()
+            self.assertIs(caught.exception.__cause__, error)
 
     def test_set_property_updates_reconnect_state_only_after_success(self):
         with MyVideoCapture(auto_reconnect=True) as cap:
@@ -312,15 +438,40 @@ class MyVideoCaptureTest(unittest.TestCase):
             self.assertEqual(self.properties.set_value.call_count, 3)
 
     def test_set_property_preserves_pixel_format_codes_and_display_names(self):
-        self.nodes["PixelFormat"] = Mock(spec=ic4.PropEnumeration, entries=[
-            SimpleNamespace(name="Mono8", display_name="Mono 8", value=ic4.PixelFormat.Mono8.value, is_available=True),
-        ])
         with MyVideoCapture() as camera:
             camera.set_property("PixelFormat", "Mono 8")
             camera.set_property("PixelFormat", ic4.PixelFormat.Mono8)
             with self.assertRaisesRegex(ValueError, "PixelFormat"):
                 camera.set_property("PixelFormat", ic4.PixelFormat.Mono16)
             self.assertEqual(self.properties.set_value.call_count, 2)
+
+    def test_incompatible_pixel_format_is_rejected_before_writing(self):
+        self.snap_sink.side_effect = [self.original_sink, Mock(), Mock(), Mock(), self.new_sink]
+        frame = np.zeros((2, 3, 1), dtype=np.uint16)
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        with MyVideoCapture(auto_reconnect=True) as camera:
+            camera.set_output_format("Mono16")
+            self.transforms.return_value = [ic4.PixelFormat.Mono8]
+            self.grabber.device_save_state.reset_mock()
+            for value in ("Mono8", "Mono 8", ic4.PixelFormat.Mono8.value):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "Mono16"):
+                    camera.set_property("PixelFormat", value, restart_stream=True)
+            self.properties.set_value.assert_not_called()
+            self.grabber.device_save_state.assert_not_called()
+            np.testing.assert_array_equal(camera.read(timeout_ms=100)[1], frame[:, :, 0])
+
+    def test_pixel_format_is_saved_for_reconnect_after_successful_restart(self):
+        current = bytearray(b"Mono8")
+        self.grabber.device_save_state.side_effect = [bytearray(b"Mono12p"), current]
+        self.snap_sink.side_effect = [self.original_sink, Mock(), self.new_sink]
+        self.grabber.device_open_from_state.side_effect = lambda _state: setattr(self.grabber, "is_device_valid", True)
+        with MyVideoCapture(auto_reconnect=True) as camera:
+            camera.set_property("PixelFormat", "Mono8", restart_stream=True)
+            self.grabber.is_device_valid = False
+            (notify,) = self.grabber.event_add_device_lost.call_args.args
+            notify(self.grabber)
+            self.assertTrue(camera.read(timeout_ms=2000)[0])
+            self.grabber.device_open_from_state.assert_called_once_with(current)
 
     def test_invalid_offset_leaves_auto_center_and_saved_state_untouched(self):
         self._add_auto("OffsetAutoCenter", "On")
@@ -1078,6 +1229,38 @@ class MyVideoCaptureTest(unittest.TestCase):
         self.assertEqual(self.exposure.value, 100.0)
         self.assertEqual(self.grabber.stream_setup.call_args_list, [call(self.original_sink), call(self.new_sink)])
 
+    def test_failed_restart_preserves_validation_errors(self):
+        self.snap_sink.side_effect = [self.original_sink, Mock(), self.new_sink]
+        restart_error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restart failed")
+        with MyVideoCapture() as camera:
+            self.grabber.stream_setup.side_effect = restart_error
+            for value, expected in (("abc", TypeError), (-1, ValueError)):
+                with self.subTest(value=value), self.assertLogs(MyVideoCapture.__module__, level="ERROR") as logs:
+                    with self.assertRaisesRegex(expected, "Gamma"):
+                        camera.set_property("Gamma", value, restart_stream=True)
+                    self.assertIs(logs.records[0].exc_info[1], restart_error)
+            self.properties.set_value.assert_not_called()
+            self.assertEqual(camera.read(timeout_ms=0), (False, None))
+
+    def test_failed_restart_preserves_write_error_and_wakes_auto_reconnect(self):
+        write_error = ic4.IC4Exception(ic4.ErrorCode.GenICamAccessDenied, "write failed")
+        restart_error = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restart failed")
+        previous = bytearray(b"previous")
+        self.grabber.device_save_state.return_value = previous
+        self.snap_sink.side_effect = [self.original_sink, Mock(), self.new_sink]
+        frame = object()
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        with MyVideoCapture(auto_reconnect=True) as camera:
+            self.properties.set_value.side_effect = write_error
+            self.grabber.stream_setup.side_effect = [restart_error, None]
+            with self.assertLogs(MyVideoCapture.__module__, level="ERROR") as logs:
+                with self.assertRaises(CameraError) as caught:
+                    camera.set_property("Gamma", 1.2, restart_stream=True)
+                self.assertIs(caught.exception.__cause__, write_error)
+                self.assertIs(logs.records[0].exc_info[1], restart_error)
+            self.assertEqual(camera.read(timeout_ms=2000), (True, frame))
+            self.grabber.device_open_from_state.assert_called_once_with(previous)
+
     def test_failed_stream_restart_does_not_expose_original_stream(self):
         camera = MyVideoCapture()
         self.grabber.stream_setup.side_effect = ic4.IC4Exception(ic4.ErrorCode.DeviceError, "restart failed")
@@ -1093,6 +1276,29 @@ class MyVideoCaptureTest(unittest.TestCase):
         self._check_failed_restart(
             lambda camera: camera.set_property("ExposureTime", 5000, restart_stream=True), b"5000.0"
         )
+
+    def test_failed_format_conversion_reconnects_with_last_working_state(self):
+        previous = bytearray(b"Mono12p")
+        self.grabber.device_save_state.return_value = previous
+        self.snap_sink.side_effect = [self.original_sink, Mock(), Mock(), self.new_sink]
+        frame = np.zeros((2, 3, 1), dtype=np.uint16)
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        error = ic4.IC4Exception(ic4.ErrorCode.ConversionNotSupported, "Mono16")
+        with MyVideoCapture(auto_reconnect=True) as camera:
+            camera.set_output_format("Mono16")
+            self.grabber.device_save_state.reset_mock()
+            self.grabber.device_save_state.return_value = bytearray(b"Mono8")
+            # 変換候補に含まれていても実際のストリーム構築で拒否されることがある。
+            self.grabber.stream_setup.side_effect = [error, None]
+            with self.assertRaises(CameraError) as raised:
+                camera.set_property("PixelFormat", "Mono8", restart_stream=True)
+            self.assertIs(raised.exception.__cause__, error)
+            ok, image = camera.read(timeout_ms=2000)
+            self.assertTrue(ok)
+            np.testing.assert_array_equal(image, frame[:, :, 0])
+            self.grabber.device_save_state.assert_not_called()
+            self.grabber.device_open_from_state.assert_called_once_with(previous)
+            self.snap_sink.assert_called_with(accepted_pixel_formats=[ic4.PixelFormat.Mono16])
 
     def test_failed_restart_stream_wakes_auto_reconnect(self):
         self._check_failed_restart(lambda camera: camera.restart_stream(), b"100.0")
@@ -1392,6 +1598,42 @@ class MyVideoCaptureTest(unittest.TestCase):
             reader.join(timeout=2)
 
         self.assertEqual(captured, [(True, frame)])
+
+    def test_read_continues_when_reconnect_finishes_before_old_snap_returns(self):
+        self._check_fast_reconnect(timeout_ms=-1, expected_wait=1000)
+
+    def test_fast_reconnect_uses_only_remaining_read_timeout(self):
+        self._check_fast_reconnect(timeout_ms=1000, expected_wait=250)
+
+    def _check_fast_reconnect(self, timeout_ms, expected_wait):
+        reconnected = Event()
+
+        def abort_old_snap(_timeout):
+            self.grabber.is_device_valid = False
+            notify(self.grabber)
+            self.assertTrue(reconnected.wait(timeout=2))
+            clock.return_value += 0.75
+            raise ic4.IC4Exception(ic4.ErrorCode.SnapAborted, "old stream stopped")
+
+        self.original_sink.snap_single.side_effect = abort_old_snap
+        self.grabber.device_open_from_state.side_effect = lambda _state: setattr(self.grabber, "is_device_valid", True)
+        frame = object()
+        self.new_sink.snap_single.return_value.numpy_copy.return_value = frame
+        with MyVideoCapture(auto_reconnect=True, on_reconnect=reconnected.set) as camera:
+            (notify,) = self.grabber.event_add_device_lost.call_args.args
+            with patch("my_video_capture.my_video_capture.monotonic", return_value=1.0) as clock:
+                self.assertEqual(camera.read(timeout_ms=timeout_ms), (True, frame))
+            self.new_sink.snap_single.assert_called_once_with(expected_wait)
+
+    def test_manual_restart_still_interrupts_read_with_auto_reconnect(self):
+        def abort_old_snap(_timeout):
+            camera.restart_stream()
+            raise ic4.IC4Exception(ic4.ErrorCode.SnapAborted, "manual restart")
+
+        self.original_sink.snap_single.side_effect = abort_old_snap
+        with MyVideoCapture(auto_reconnect=True) as camera:
+            self.assertEqual(camera.read(), (False, None))
+            self.new_sink.snap_single.assert_not_called()
 
     def test_release_wakes_read_waiting_indefinitely(self):
         def wait_for_stream(timeout):
