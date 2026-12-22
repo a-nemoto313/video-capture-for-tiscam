@@ -26,6 +26,8 @@ uv pip install numpy git+https://github.com/a-nemoto313/video-capture-for-tiscam
 
 使い方は[旧版の README](https://github.com/a-nemoto313/video-capture-for-tiscam/blob/v1.2.0/README.md)を参照してください。
 
+`v1.2.0` の XML 設定ファイルは IC4 では読み込めません。IC4 を使う場合は、[クイックスタート](#クイックスタート)の手順で設定を JSON に保存してください。
+
 ## クイックスタート
 
 通常は、使用するカメラの設定ファイルを指定して起動します。次の例は、保存済みの `camera.json` に記録されたカメラを開き、撮影設定と画像の向きを復元します。
@@ -136,14 +138,6 @@ with cap:
 
 `MyVideoCapture()` は最初に検出したカメラを開きます。対象のカメラや撮影条件が判定結果に影響する場合は、設定ファイルなしでの再試行を避けてください。上の例では、未接続や設定の適用途中の失敗、撮影開始の失敗はそのまま呼び出し元に伝わります。
 
-### 以前のコードからの移行
-
-新しい例外は組み込みの `ConnectionError` や `RuntimeError` を継承しません。カメラ操作の例外を個別に捕捉する場合は、インポートと `except` を次のように変更してください。
-
-- 未接続や切断は `ConnectionError` から `CameraConnectionError` に変更します。
-- 解放後の操作は `ConnectionError` から、設定画面の表示中やトリガー無効時の操作は `RuntimeError` から、それぞれ `CameraStateError` に変更します。
-- SDK の `IC4Exception` を捕捉していた場合は `CameraError` に変更します。
-
 ## 複数カメラのソフトウェアトリガー撮影
 
 各カメラを一度だけトリガー待ちに設定し、全台に発行してから画像を読み出します。先に届いた画像はカメラごとのキューに保持されます。
@@ -239,7 +233,7 @@ print(gain["value"], gain["auto"])
 ```
 
 - `ExposureTime` は設定・取得ともに **マイクロ秒（µs）** です。現在値、最小値、最大値、刻み幅はすべて同じ単位です。DirectShow の `Exposure` が秒単位の機種でも、`ExposureTime` を指定すると自動で換算します。
-- `set_exposure_ms()`、`get_exposure_ms()`、`set_gain()`、`get_gain()` は廃止しました。以前の露光設定値は 1000 倍して指定してください。取得した露光時間を ms で使う場合は `exposure["value"] / 1000` で換算できます。
+- 取得した露光時間をミリ秒（ms）で使う場合は `exposure["value"] / 1000` で換算できます。
 - `Gain` は、dB などカメラが公開する単位で指定します。
 - 既定では、トリガーの受信方式が変わる場合を除き、撮影を続けたまま設定します。`cap.set_property("ExposureTime", 5000, restart_stream=True)` のように指定すると、撮影を停止してから設定し、次の `read()` は再開後のフレームを待ちます。外部トリガーを使う場合は、再開後にトリガーが必要です。
 - その他のプロパティはカメラが公開する名前、単位、範囲、列挙型の選択肢に従います。たとえば、`Gamma` が書き込み可能で 1.0 が範囲内なら、`cap.set_property("Gamma", 1.0)` で設定できます。
@@ -287,7 +281,7 @@ print(gain["value"], gain["auto"])
 
 対応機種では `OffsetAutoCenter` も保存します。`On` なら復元時の解像度に合わせて撮影範囲を中央に配置し、`Off` なら手動で設定した `OffsetX` と `OffsetY` を復元します。これらの項目を含まない既存の JSON から保存時の位置は復元できないため、必要な位置に設定してから保存し直してください。
 
-`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と従来の IC4 デバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能や形式不正の場合は `CameraConfigError`、記録されたカメラが見つからない場合は `CameraConnectionError` になります。`release()` 後も `load_properties()` でカメラを開き直せます。
+`MyVideoCapture(config_file_path="camera.json")` と `cap.load_properties("camera.json")` はこの形式と IC4 のデバイス状態 JSON を読み込めます。ファイルが存在しなければ `FileNotFoundError`、読み取り不能や形式不正の場合は `CameraConfigError`、記録されたカメラが見つからない場合は `CameraConnectionError` になります。`release()` 後も `load_properties()` でカメラを開き直せます。
 
 `load_properties()` は、撮影を止める前に JSON や反転設定の形式を検証します。カメラを閉じた後に SDK が設定の読み取りに失敗した場合は、元の撮影状態への復元を試みます。復元にも失敗した場合は、復元時の例外を呼び出し元に伝えます。
 
@@ -295,8 +289,6 @@ IC Capture 4 の設定 JSON はカメラごとに 1 ファイルずつ用意し�
 接続中のカメラの一意名と `devices` 内の `name` を照合し、一致するカメラが 1 台のときだけ `state` 内の露光、ゲイン、解像度などを適用します。自動調整中に保存されなかった手動値や、アプリのフィルター・表示設定は復元しません。
 
 読み込み時に元ファイルの変更や中間ファイルの作成は行いません。`save_properties()` はライブラリ独自形式で保存するため、元の設定を残す場合は別の保存先を指定してください。
-
-IC3 の XML を使っていた場合は、IC4 の設定画面で各項目を設定し直し、JSON に保存してください。IC3 のコンストラクター引数 `dll_path` と `load_properties()` の引数 `should_open_device` は廃止しました。
 
 ## LICENSE
 Copyright (C) 2022, サイトー株式会社, all rights reserved.
