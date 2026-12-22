@@ -998,6 +998,29 @@ class MyVideoCaptureTest(unittest.TestCase):
                 dismissed.set()
             self.assertTrue(saved.wait(1))
 
+    def test_get_property_info_reports_units(self):
+        self.gain.unit = "dB"
+        self.nodes["Gamma"].unit = ""
+        with MyVideoCapture() as camera:
+            self.assertEqual(camera.get_property_info("ExposureTime")["unit"], "µs")
+            self.assertEqual(camera.get_property_info("Gain")["unit"], "dB")
+            self.assertIsNone(camera.get_property_info("Gamma")["unit"])
+            self.assertIsNone(camera.get_property_info("TriggerMode")["unit"])
+
+    def test_get_property_info_normalizes_microseconds_without_rescaling(self):
+        delay = Mock(spec=ic4.PropFloat, value=3.1, minimum=0, maximum=1000,
+                     increment_mode=ic4.PropertyIncrementMode.INCREMENT, increment=0.1,
+                     is_readonly=False, is_locked=False)
+        self.nodes["TriggerDelay"] = delay
+        with MyVideoCapture() as camera:
+            for unit in ("us", "\u03bcs", "µs"):
+                with self.subTest(unit=unit):
+                    delay.unit = unit
+                    info = camera.get_property_info("TriggerDelay")
+                    self.assertEqual(info["unit"], "µs")
+                    self.assertEqual((info["value"], info["minimum"], info["maximum"], info["increment"]),
+                                     (3.1, 0, 1000, 0.1))
+
     def test_get_property_info_uses_legacy_exposure_and_integer_gain(self):
         missing = ic4.IC4Exception(ic4.ErrorCode.GenICamFeatureNotFound, "missing")
         mismatch = ic4.IC4Exception(ic4.ErrorCode.GenICamTypeMismatch, "integer")
@@ -1012,18 +1035,18 @@ class MyVideoCaptureTest(unittest.TestCase):
         self._add_auto("Exposure_Auto", True)
         self._add_auto("Gain_Auto", True)
         self.properties.find_integer.return_value = Mock(
-            spec=ic4.PropInteger, value=2, minimum=0, maximum=4, increment=1,
+            spec=ic4.PropInteger, value=2, minimum=0, maximum=4, increment=1, unit="dB",
             increment_mode=ic4.PropertyIncrementMode.INCREMENT, is_readonly=True, is_locked=False,
         )
         with MyVideoCapture() as camera:
             self.assertEqual(
                 camera.get_property_info("ExposureTime"),
-                dict(type="float", value=5000, minimum=1000, maximum=200000, increment=100,
+                dict(type="float", value=5000, unit="µs", minimum=1000, maximum=200000, increment=100,
                      auto=True, read_only=True, choices=None),
             )
             self.assertEqual(
                 camera.get_property_info("Gain"),
-                dict(type="int", value=2, minimum=0, maximum=4, increment=1,
+                dict(type="int", value=2, unit="dB", minimum=0, maximum=4, increment=1,
                      auto=True, read_only=True, choices=None),
             )
             self.properties.set_value.assert_not_called()
