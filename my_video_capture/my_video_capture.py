@@ -271,7 +271,7 @@ class MyVideoCapture:
             result = self._read_frame(sink, wait_ms)
             if result[0] or (deadline is not None and monotonic() >= deadline):
                 return result
-            # 旧ストリームの中断を受け取る前に再接続が完了している場合も、新しい画像を待つ。
+            # 中断の検出より先に再接続が完了した場合も、新しい画像を待つ。
             if self.is_connected and generation == self._reconnect_generation:
                 return result
         return False, None
@@ -573,7 +573,7 @@ class MyVideoCapture:
         _camera_setting_change() で行う。
 
         Args:
-            name: プロパティ名。旧型カメラでも露光時間には ExposureTime を指定できる。
+            name: プロパティ名。DirectShow の Exposure を公開する機種でも、露光時間は ExposureTime で指定する。
             value: ExposureTime はマイクロ秒（µs）、その他はカメラの単位で指定する値。
                 数値は int または float、真偽値は bool、文字列と列挙型の選択肢は str で指定する。
                 IC4 が真偽値に対応付けられる列挙型には bool、PixelFormat には数値コードも指定できる。
@@ -595,7 +595,7 @@ class MyVideoCapture:
         """デバイスプロパティの値と設定条件を取得する。
 
         Args:
-            name: プロパティ名。旧型カメラでも露光時間には ExposureTime を指定できる。
+            name: プロパティ名。DirectShow の Exposure を公開する機種でも、露光時間は ExposureTime で指定する。
 
         Returns:
             型、現在値、書き込み制限、数値の範囲と刻み幅、列挙型の選択肢を持つ辞書。
@@ -944,7 +944,7 @@ class MyVideoCapture:
             if restart_stream:
                 if self._grabber.is_streaming:
                     self._grabber.stream_stop()
-                # 変更前から待機していた read() に古いストリームの画像を返させない。
+                # 設定変更前から待機していた read() に、変更前のストリームの画像を返させない。
                 self._sink = None
             change_succeeded = False
             try:
@@ -1102,8 +1102,8 @@ class MyVideoCapture:
     def _try_reconnect(self, device_name: str, state: bytearray) -> bool:
         """検出されたカメラが復元対象の個体であることを確認し、撮影を再開する。
 
-        呼び出し側は _lock を保持する。旧デバイスを閉じ、カメラの再列挙で一意名を
-        照合した後、保存済みのカメラの識別情報と撮影設定を使って開く。
+        呼び出し側は _lock を保持する。再接続前のカメラとの接続を終了し、カメラを再列挙して
+        一意名を照合した後、保存済みのカメラの識別情報と撮影設定を使って開く。
         カメラを開き直す試行の直前に再接続カウンター _reconnect_generation を 1 増やす。
         開いた個体を再確認し、トリガー設定を読み直して現在の出力形式で撮影を開始する。
         デバイスを開いた後にストリームの準備が失敗した場合はデバイスを閉じる。
@@ -1140,7 +1140,7 @@ class MyVideoCapture:
 
         呼び出し側は _lock を保持する。解放済みフラグを立て、シンクと再接続用の情報を解除し、
         _stream_changed で撮影再開を待つ read() に通知する。
-        旧再接続イベントがあれば通知する。ワーカーは自分が保持するイベントと現行のイベントが
+        解除前の再接続イベントがあれば通知する。ワーカーは自分が保持するイベントと現行のイベントが
         一致しないことを検出し、自身のスレッドで終了する。
         SDK の切断通知を解除し、デバイスを閉じる。設定画面を表示中の場合は画面の終了処理に
         デバイスのクローズを委ねる。
@@ -1169,7 +1169,7 @@ class MyVideoCapture:
     def _close_device(self) -> None:
         """カメラを閉じ、IC4 に現在のストリームを停止させる。
 
-        SDK でデバイスを閉じる前に _sink を None にして、取得中の read() が旧シンクからの画像を
+        SDK でデバイスを閉じる前に _sink を None にして、取得中の read() が停止前のシンクからの画像を
         返さないようにする。返却済みの NumPy 配列は独立したメモリで利用できる。
         デバイスが開いている場合だけ device_close() を呼び、撮影を停止する。
         デバイスの開き直しにも使う処理なので、解放フラグや切断通知の登録は個別に扱う。

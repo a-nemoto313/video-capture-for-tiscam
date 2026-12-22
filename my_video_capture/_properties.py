@@ -16,7 +16,7 @@ import imagingcontrol4 as ic4
 from . import _image
 
 
-# 分離前のロガー名を維持し、利用側のログ設定を引き続き適用する。
+# MyVideoCapture とロガー名を共通にし、利用側のログ設定を適用する。
 _logger = logging.getLogger("my_video_capture.my_video_capture")
 _missing_feature_codes = (ic4.ErrorCode.GenICamFeatureNotFound, ic4.ErrorCode.GenICamNotImplemented)
 _AutoValue = Union[str, bool]

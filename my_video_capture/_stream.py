@@ -47,7 +47,6 @@ class _TriggerListener(ic4.QueueSinkListener):
         Returns:
             バッファの確保に成功し、ストリームの開始を許可する場合は True。
         """
-        # 同じシンクの再開時も、停止通知は旧ストリームの読み出し側に残す。
         self.frames = Queue()
         sink.alloc_and_queue_buffers(min_buffers_required + 1)
         return True
