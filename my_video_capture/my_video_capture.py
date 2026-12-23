@@ -179,7 +179,7 @@ class MyVideoCapture:
                 self._register_disconnect_callback()
                 if config_file_path:
                     path = Path(config_file_path)
-                    self._open_config(path, _config.read_config(path))
+                    self._open_device_from_config(path, _config.read_config(path))
                 else:
                     devices = ic4.DeviceEnum.devices()
                     if not devices:
@@ -386,7 +386,7 @@ class MyVideoCapture:
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
             _config.save_config(config_file_path, _config.get_device_state(self._grabber), flips)
 
-    def _open_config(self, path: Path, config: _Config) -> None:
+    def _open_device_from_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。
 
         _config.read_config() が返した内容に応じ、SDK に IC4 形式の JSON ファイルを直接読み込ませるか、
@@ -495,7 +495,7 @@ class MyVideoCapture:
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
             self._close_device()
             try:
-                self._open_config(config_path, config)
+                self._open_device_from_config(config_path, config)
                 self._start_capture_after_open()
                 self._save_reconnect_state()
             except (FileNotFoundError, CameraConfigError, ic4.IC4Exception) as load_error:
