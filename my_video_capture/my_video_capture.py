@@ -179,7 +179,7 @@ class MyVideoCapture:
                 self._register_disconnect_callback()
                 if config_file_path:
                     path = Path(config_file_path)
-                    self._open_config(path, _config.read_config(path))
+                    self._open_device_from_config(path, _config.read_config(path))
                 else:
                     devices = ic4.DeviceEnum.devices()
                     if not devices:
@@ -386,7 +386,7 @@ class MyVideoCapture:
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
             _config.save_config(config_file_path, _config.get_device_state(self._grabber), flips)
 
-    def _open_config(self, path: Path, config: _Config) -> None:
+    def _open_device_from_config(self, path: Path, config: _Config) -> None:
         """撮影開始前にデバイスを開き、指定された向きを適用する。
 
         _config.read_config() が返した内容に応じ、SDK に IC4 形式の JSON ファイルを直接読み込ませるか、
@@ -495,7 +495,7 @@ class MyVideoCapture:
             # 新しいストリームを開き、設定切り替え前のフレームを残さない。
             self._close_device()
             try:
-                self._open_config(config_path, config)
+                self._open_device_from_config(config_path, config)
                 self._start_capture_after_open()
                 self._save_reconnect_state()
             except (FileNotFoundError, CameraConfigError, ic4.IC4Exception) as load_error:
@@ -1026,7 +1026,7 @@ class MyVideoCapture:
         self._device_lost_token = self._grabber.event_add_device_lost(notify)
         if reconnect_event is not None:
             try:
-                Thread(target=self._wait_for_reconnect, args=(ref(self), reconnect_event), daemon=True).start()
+                Thread(target=self._run_reconnect_worker, args=(ref(self), reconnect_event), daemon=True).start()
             except RuntimeError as error:
                 # 解放後の load_config() でも、次回は通知と待機を登録し直せるようにする。
                 self._grabber.event_remove_device_lost(self._device_lost_token)
@@ -1050,7 +1050,7 @@ class MyVideoCapture:
             self._reconnect_state = (device_name, _config.get_device_state(self._grabber))
 
     @staticmethod
-    def _wait_for_reconnect(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:
+    def _run_reconnect_worker(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:
         """バックグラウンドで切断通知を待ち、同じ個体への再接続を試行する。
 
         イベントを受信すると _lock を取得して、解放状態、ダイアログの表示状態、
