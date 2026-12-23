@@ -1026,7 +1026,7 @@ class MyVideoCapture:
         self._device_lost_token = self._grabber.event_add_device_lost(notify)
         if reconnect_event is not None:
             try:
-                Thread(target=self._wait_for_reconnect, args=(ref(self), reconnect_event), daemon=True).start()
+                Thread(target=self._run_reconnect_worker, args=(ref(self), reconnect_event), daemon=True).start()
             except RuntimeError as error:
                 # 解放後の load_config() でも、次回は通知と待機を登録し直せるようにする。
                 self._grabber.event_remove_device_lost(self._device_lost_token)
@@ -1050,7 +1050,7 @@ class MyVideoCapture:
             self._reconnect_state = (device_name, _config.get_device_state(self._grabber))
 
     @staticmethod
-    def _wait_for_reconnect(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:
+    def _run_reconnect_worker(capture_ref: "ReferenceType[MyVideoCapture]", reconnect_event: Event) -> None:
         """バックグラウンドで切断通知を待ち、同じ個体への再接続を試行する。
 
         イベントを受信すると _lock を取得して、解放状態、ダイアログの表示状態、
