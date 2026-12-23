@@ -232,6 +232,18 @@ class MyVideoCapture:
                 pass
 
     @_translate_camera_errors
+    def release(self) -> None:
+        """画像取得、通知、再接続の待機を終了する。
+
+        設定画面の表示中は、画面を閉じた後にデバイスを閉じる。
+
+        Raises:
+            CameraError: IC4 の通知登録の解除やデバイスの解放に失敗した場合。
+        """
+        with self._lock:
+            self._release_resources()
+
+    @_translate_camera_errors
     def read(self, timeout_ms: SupportsIndex = -1) -> _ReadResult:
         """次のフレームを取得する。
 
@@ -276,60 +288,6 @@ class MyVideoCapture:
                 return result
         return False, None
 
-    def _read_frame(self, sink: Optional[_stream._Sink], timeout_ms: int) -> _ReadResult:
-        """指定されたストリームから次のフレームを取得する。
-
-        フレームの待機中に停止や再接続ができるよう _lock を保持せずに画像を待つ。
-        無期限待機は 1 秒ずつ繰り返し、タイムアウトするたびに指定された sink が
-        現在の self._sink と同じオブジェクトか、カメラが接続中かを確認する。
-        取得した画像バッファのデータは NumPy 配列にコピーし、必ずバッファを解放する。
-        取得後にも同じ確認を行い、シンクが切り替わっていたりカメラが切断されていたりすれば
-        取得した画像を破棄する。
-
-        Args:
-            sink: 取得対象のシンク。使用可能なシンクがなければ None。
-            timeout_ms: 待機時間（ミリ秒）。-1 は無期限、0 は待機なし。
-
-        Returns:
-            取得成功時は (True, frame)。タイムアウト、ストリームの停止・切り替え、
-            またはカメラの切断で取得できなければ (False, None)。
-
-        Raises:
-            ic4.IC4Exception: 画像取得時に想定外の SDK エラーが発生した場合。
-            RuntimeError: 取得画像の画素形式が IC4 の NumPy 配列化に対応していない場合。
-        """
-        if sink is None:
-            return False, None
-
-        # フレーム待機中も別スレッドからストリームを閉じられるようにする。
-        expand_mono8_to_bgr8 = self._expand_mono8_to_bgr8
-        output_format = self._output_format
-        while sink is self._sink and self.is_connected:
-            try:
-                buffer = sink.snap_single(1000 if timeout_ms == -1 else timeout_ms)
-            except ic4.IC4Exception as error:
-                if error.code == ic4.ErrorCode.Timeout and timeout_ms == -1:
-                    continue
-                if error.code in (
-                    ic4.ErrorCode.Timeout,
-                    ic4.ErrorCode.SnapAborted,
-                    ic4.ErrorCode.SinkNotConnected,
-                    ic4.ErrorCode.DeviceInvalid,
-                ) or sink is not self._sink or not self.is_connected:
-                    return False, None
-                raise
-
-            try:
-                frame = _image.convert_frame(
-                    buffer, output_format, self._software_flip_axes, expand_mono8_to_bgr8
-                )
-            finally:
-                buffer.release()
-
-            if sink is self._sink and self.is_connected:
-                return True, frame
-        return False, None
-
     @_translate_camera_errors
     def restart_stream(self) -> None:
         """接続中のカメラで、現在の出力形式のまま撮影を停止・再開する。
@@ -355,18 +313,6 @@ class MyVideoCapture:
                     self._reconnect_event.set()
 
     @_translate_camera_errors
-    def release(self) -> None:
-        """画像取得、通知、再接続の待機を終了する。
-
-        設定画面の表示中は、画面を閉じた後にデバイスを閉じる。
-
-        Raises:
-            CameraError: IC4 の通知登録の解除やデバイスの解放に失敗した場合。
-        """
-        with self._lock:
-            self._release_resources()
-
-    @_translate_camera_errors
     def save_config(self, config_file_path: _Path) -> None:
         """カメラの識別情報と撮影設定、画像の向きを同じ JSON に保存する。
 
@@ -385,82 +331,6 @@ class MyVideoCapture:
             self._check_connected()
             flips = _properties.get_flip(self._grabber.device_property_map, self._software_flip_axes)
             _config.save_config(config_file_path, _config.get_device_state(self._grabber), flips)
-
-    def _open_device_from_config(self, path: Path, config: _Config) -> None:
-        """撮影開始前にデバイスを開き、指定された向きを適用する。
-
-        _config.read_config() が返した内容に応じ、SDK に IC4 形式の JSON ファイルを直接読み込ませるか、
-        カメラの識別情報と撮影設定を含むバイト列でデバイスを開く。以前のソフトウェア反転軸は初期化する。
-        独自形式の反転設定がある場合は適用し、IC4・IC Capture 4 形式では
-        撮影設定に含まれる反転設定を使用する。
-
-        Args:
-            path: 設定ファイルのパス。SDK がファイルを直接読む場合とエラー表示に使用する。
-            config: 検証済みのカメラの識別情報と撮影設定を含むバイト列、および反転設定の組。
-                IC4 形式の JSON ファイルなら None。
-
-        Raises:
-            FileNotFoundError: SDK が直接読み込むファイルが存在しない場合。
-            CameraConfigError: SDK による設定の読み取り・解析に失敗した場合。
-            ic4.IC4Exception: デバイスの接続や撮影設定の適用、反転設定に失敗した場合など。
-        """
-        try:
-            if config is None:
-                self._grabber.device_open_from_state_file(str(path))
-                flips = None
-            else:
-                state, flips = config
-                self._grabber.device_open_from_state(state)
-        except ic4.IC4Exception as error:
-            # 設定が一部でも適用された可能性のある失敗は、読み取りエラーに含めない。
-            if config is None and error.code == ic4.ErrorCode.FilePathNotFound:
-                raise FileNotFoundError(ENOENT, error.message, str(path)) from error
-            if error.code == ic4.ErrorCode.ParseError or (
-                config is None and error.code in (ic4.ErrorCode.FileAccessDenied, ic4.ErrorCode.FileFailedToReadData)
-            ):
-                raise CameraConfigError(f"設定を読み込めません。{path}: {error.message}") from error
-            raise
-
-        self._software_flip_axes = ()
-        # IC Capture 4 の ReverseX/Y はデバイス状態に含まれるため上書きしない。
-        if flips is not None:
-            self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
-
-    def _start_capture_after_open(self) -> None:
-        """カメラを開いた直後の設定に合わせて受信方式を選ぶ。
-
-        起動、設定ファイルの適用、再接続に共通の処理。
-        開いたカメラのトリガー設定を読み直して _software_trigger を更新し、
-        現在要求されている出力形式で撮影を開始する。
-
-        Raises:
-            ic4.IC4Exception: トリガー設定の取得やストリームの開始に失敗した場合。
-        """
-        self._software_trigger = _properties.detect_software_trigger(self._grabber.device_property_map)
-        self._start_stream()
-
-    def _refresh_trigger_mode(self) -> bool:
-        """設定変更後のトリガー状態を読み直し、受信方式の変更を反映する。
-
-        ソフトウェアトリガー用の受信キューが必要か以前の判定と比較する。
-        必要性が変化したときだけ撮影を停止し、self._sink を None にする。
-        呼び出し側は戻り値が True の場合に、新しい受信方式で撮影を開始する。
-
-        Returns:
-            受信方式が変わり、新しいストリームの開始が必要なら True。
-
-        Raises:
-            ic4.IC4Exception: トリガー設定の取得や撮影の停止に失敗した場合。
-        """
-        enabled = _properties.detect_software_trigger(self._grabber.device_property_map)
-        if enabled == self._software_trigger:
-            return False
-        # restart_stream=True の場合は書き込み前に停止済み。
-        if self._sink is not None and self._grabber.is_streaming:
-            self._grabber.stream_stop()
-        self._sink = None
-        self._software_trigger = enabled
-        return True
 
     @_translate_camera_errors
     def load_config(self, config_file_path: _Path) -> None:
@@ -612,6 +482,25 @@ class MyVideoCapture:
             return _properties.get_property_info(self._grabber.device_property_map, name)
 
     @_translate_camera_errors
+    def list_available_properties(self) -> List[str]:
+        """カメラが公開している利用可能なプロパティの名前を返す。
+
+        Returns:
+            カテゴリーを除いた、現在利用できるプロパティ名のリスト。
+
+        Raises:
+            CameraConnectionError: カメラに接続されていない場合。
+            CameraStateError: カメラが解放済みの場合。
+            CameraError: 接続中のカメラでプロパティの列挙に失敗した場合。
+        """
+        with self._lock:
+            self._check_connected()
+            return [
+                prop.name for prop in self._grabber.device_property_map.all
+                if prop.is_available and prop.type != ic4.PropertyType.CATEGORY
+            ]
+
+    @_translate_camera_errors
     def list_available_output_formats(self) -> Tuple[str, ...]:
         """撮影を続けながら、現在の PixelFormat から read() が返せる画像の画素形式を調べる。
 
@@ -626,19 +515,6 @@ class MyVideoCapture:
         with self._lock:
             self._check_connected()
             return self._available_output_formats(_image.source_format(self._grabber.device_property_map))
-
-    def _available_output_formats(self, source_format: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
-        """カメラが送信する画像から read() が返せる画素形式を求める。
-
-        Args:
-            source_format: カメラが IC4 へ送信する画像の画素形式。IC4 が識別できない場合は None。
-
-        Returns:
-            read() が返せる画素形式名のタプル。カメラが送信する画素形式が不明なら、
-            シンクが設定されている場合は現在の出力形式のみ、シンクがなければ空のタプル。
-        """
-        current = self._output_format if self._sink is not None else None
-        return _image.list_available_output_formats(source_format, current)
 
     @_translate_camera_errors
     def set_output_format(self, pixel_format: str) -> None:
@@ -710,23 +586,6 @@ class MyVideoCapture:
         with self._camera_setting_change("反転設定", restart_stream=True):
             self._apply_flip(requested_flips)
 
-    def _apply_flip(self, requested_flips: Dict[str, bool]) -> None:
-        """カメラ側で可能な反転を適用し、画像取得時に反転する軸を更新する。
-
-        カメラ側の機能で反転できない場合に備え、反転が必要な NumPy 配列の軸を
-        _software_flip_axes に保持する。配列の変換時にこの情報を使う。
-
-        Args:
-            requested_flips: ReverseX（左右）と ReverseY（上下）のうち、変更する軸と反転の有無。
-                指定しなかった軸は現在の設定を維持する。
-
-        Raises:
-            ic4.IC4Exception: 反転プロパティの設定などに失敗した場合。
-        """
-        self._software_flip_axes = _properties.apply_flip(
-            self._grabber.device_property_map, self._software_flip_axes, requested_flips
-        )
-
     def show_property_dialog(self, *, blocking: bool = True) -> None:
         """Windows 標準の IC4 カメラ設定ダイアログを開く。
 
@@ -752,68 +611,6 @@ class MyVideoCapture:
                 return
         self._run_property_dialog()
 
-    @_translate_camera_errors
-    def _run_property_dialog(self) -> None:
-        """ダイアログを表示し、終了後に設定保存または保留中の解放を行う。
-
-        表示中にも画像やカメラの識別情報・撮影設定を取得できるよう _lock を保持せずに
-        IC4 のダイアログを開く。IC4 による一時的なストリームの停止・再開を許可する。
-        ダイアログの終了処理では _lock を取得して表示中フラグを解除し、
-        解放要求があればデバイスを閉じる。正常終了して接続中ならトリガー設定を確認し、
-        必要に応じてストリームを再開して、再接続用の識別情報と撮影設定を更新する。
-        ダイアログの表示や表示後の設定更新で SDK エラーが発生した場合、
-        接続を失っていればその例外を抑制する。最後に自動再接続が有効ならワーカーに通知する。
-
-        Raises:
-            CameraError: 接続中にダイアログの表示、撮影の再開、再接続用の識別情報や撮影設定の保存などに
-                失敗した場合。
-        """
-        dialog_closed = False
-        try:
-            ic4.Dialogs.grabber_device_properties(
-                self._grabber, parent=0, flags=ic4.PropertyDialogFlags.ALLOW_STREAM_RESTART
-            )
-            dialog_closed = True
-        except ic4.IC4Exception:
-            if self.is_connected:
-                raise
-        finally:
-            with self._lock:
-                self._dialog_open = False
-                try:
-                    if self._released:
-                        self._close_device()
-                    elif dialog_closed and self.is_connected:
-                        try:
-                            if self._refresh_trigger_mode():
-                                self._start_stream()
-                            self._save_reconnect_state()
-                        except ic4.IC4Exception:
-                            if self.is_connected:
-                                raise
-                finally:
-                    if self._reconnect_event is not None:
-                        self._reconnect_event.set()
-
-    @_translate_camera_errors
-    def list_available_properties(self) -> List[str]:
-        """カメラが公開している利用可能なプロパティの名前を返す。
-
-        Returns:
-            カテゴリーを除いた、現在利用できるプロパティ名のリスト。
-
-        Raises:
-            CameraConnectionError: カメラに接続されていない場合。
-            CameraStateError: カメラが解放済みの場合。
-            CameraError: 接続中のカメラでプロパティの列挙に失敗した場合。
-        """
-        with self._lock:
-            self._check_connected()
-            return [
-                prop.name for prop in self._grabber.device_property_map.all
-                if prop.is_available and prop.type != ic4.PropertyType.CATEGORY
-            ]
-
     @property
     @_translate_camera_errors
     def is_connected(self) -> bool:
@@ -833,6 +630,145 @@ class MyVideoCapture:
         """取得画像の高さを返す。取得停止時は 0 を返す。"""
         image_type = self._stream_image_type()
         return image_type.height if image_type is not None else 0
+
+    def _open_device_from_config(self, path: Path, config: _Config) -> None:
+        """撮影開始前にデバイスを開き、指定された向きを適用する。
+
+        _config.read_config() が返した内容に応じ、SDK に IC4 形式の JSON ファイルを直接読み込ませるか、
+        カメラの識別情報と撮影設定を含むバイト列でデバイスを開く。以前のソフトウェア反転軸は初期化する。
+        独自形式の反転設定がある場合は適用し、IC4・IC Capture 4 形式では
+        撮影設定に含まれる反転設定を使用する。
+
+        Args:
+            path: 設定ファイルのパス。SDK がファイルを直接読む場合とエラー表示に使用する。
+            config: 検証済みのカメラの識別情報と撮影設定を含むバイト列、および反転設定の組。
+                IC4 形式の JSON ファイルなら None。
+
+        Raises:
+            FileNotFoundError: SDK が直接読み込むファイルが存在しない場合。
+            CameraConfigError: SDK による設定の読み取り・解析に失敗した場合。
+            ic4.IC4Exception: デバイスの接続や撮影設定の適用、反転設定に失敗した場合など。
+        """
+        try:
+            if config is None:
+                self._grabber.device_open_from_state_file(str(path))
+                flips = None
+            else:
+                state, flips = config
+                self._grabber.device_open_from_state(state)
+        except ic4.IC4Exception as error:
+            # 設定が一部でも適用された可能性のある失敗は、読み取りエラーに含めない。
+            if config is None and error.code == ic4.ErrorCode.FilePathNotFound:
+                raise FileNotFoundError(ENOENT, error.message, str(path)) from error
+            if error.code == ic4.ErrorCode.ParseError or (
+                config is None and error.code in (ic4.ErrorCode.FileAccessDenied, ic4.ErrorCode.FileFailedToReadData)
+            ):
+                raise CameraConfigError(f"設定を読み込めません。{path}: {error.message}") from error
+            raise
+
+        self._software_flip_axes = ()
+        # IC Capture 4 の ReverseX/Y はデバイス状態に含まれるため上書きしない。
+        if flips is not None:
+            self._apply_flip({ic4.PropId.REVERSE_X: flips[0], ic4.PropId.REVERSE_Y: flips[1]})
+
+    def _start_capture_after_open(self) -> None:
+        """カメラを開いた直後の設定に合わせて受信方式を選ぶ。
+
+        起動、設定ファイルの適用、再接続に共通の処理。
+        開いたカメラのトリガー設定を読み直して _software_trigger を更新し、
+        現在要求されている出力形式で撮影を開始する。
+
+        Raises:
+            ic4.IC4Exception: トリガー設定の取得やストリームの開始に失敗した場合。
+        """
+        self._software_trigger = _properties.detect_software_trigger(self._grabber.device_property_map)
+        self._start_stream()
+
+    def _read_frame(self, sink: Optional[_stream._Sink], timeout_ms: int) -> _ReadResult:
+        """指定されたストリームから次のフレームを取得する。
+
+        フレームの待機中に停止や再接続ができるよう _lock を保持せずに画像を待つ。
+        無期限待機は 1 秒ずつ繰り返し、タイムアウトするたびに指定された sink が
+        現在の self._sink と同じオブジェクトか、カメラが接続中かを確認する。
+        取得した画像バッファのデータは NumPy 配列にコピーし、必ずバッファを解放する。
+        取得後にも同じ確認を行い、シンクが切り替わっていたりカメラが切断されていたりすれば
+        取得した画像を破棄する。
+
+        Args:
+            sink: 取得対象のシンク。使用可能なシンクがなければ None。
+            timeout_ms: 待機時間（ミリ秒）。-1 は無期限、0 は待機なし。
+
+        Returns:
+            取得成功時は (True, frame)。タイムアウト、ストリームの停止・切り替え、
+            またはカメラの切断で取得できなければ (False, None)。
+
+        Raises:
+            ic4.IC4Exception: 画像取得時に想定外の SDK エラーが発生した場合。
+            RuntimeError: 取得画像の画素形式が IC4 の NumPy 配列化に対応していない場合。
+        """
+        if sink is None:
+            return False, None
+
+        # フレーム待機中も別スレッドからストリームを閉じられるようにする。
+        expand_mono8_to_bgr8 = self._expand_mono8_to_bgr8
+        output_format = self._output_format
+        while sink is self._sink and self.is_connected:
+            try:
+                buffer = sink.snap_single(1000 if timeout_ms == -1 else timeout_ms)
+            except ic4.IC4Exception as error:
+                if error.code == ic4.ErrorCode.Timeout and timeout_ms == -1:
+                    continue
+                if error.code in (
+                    ic4.ErrorCode.Timeout,
+                    ic4.ErrorCode.SnapAborted,
+                    ic4.ErrorCode.SinkNotConnected,
+                    ic4.ErrorCode.DeviceInvalid,
+                ) or sink is not self._sink or not self.is_connected:
+                    return False, None
+                raise
+
+            try:
+                frame = _image.convert_frame(
+                    buffer, output_format, self._software_flip_axes, expand_mono8_to_bgr8
+                )
+            finally:
+                buffer.release()
+
+            if sink is self._sink and self.is_connected:
+                return True, frame
+        return False, None
+
+    def _wait_for_stream(
+        self, reconnect_event: Event, deadline: Optional[float]
+    ) -> Optional[Tuple[_stream._Sink, int]]:
+        """自動再接続で使用可能なシンクが用意されるまで待つ。
+
+        接続中かつ self._sink が存在する場合は、残り時間を確認する前にシンクを返す。
+        シンクをまだ使用できない場合は _stream_changed.wait() で期限まで通知を待ち、
+        接続状態とシンクの有無を再確認する。
+
+        Args:
+            reconnect_event: 待機を開始した時点の再接続イベント。解放時に無効になる。
+            deadline: monotonic() と同じ時計で表した期限（秒）。None は無期限。
+
+        Returns:
+            使用するシンクと取得時点の再接続カウンター値の組。
+            利用可能なシンクがない状態で期限切れや復元用の設定の欠如を検出した場合、
+            または解放された場合は None。
+        """
+        with self._stream_changed:
+            while reconnect_event is self._reconnect_event:
+                generation = self._reconnect_generation
+                sink = self._sink
+                if sink is not None and self.is_connected:
+                    return sink, generation
+                if self._reconnect_state is None:
+                    break
+                remaining = None if deadline is None else deadline - monotonic()
+                if remaining is not None and remaining <= 0:
+                    break
+                self._stream_changed.wait(timeout=remaining)
+        return None
 
     def _stream_image_type(self) -> Optional[ic4.ImageType]:
         """現在のストリームの出力画像の形式とサイズを取得する。
@@ -876,38 +812,6 @@ class MyVideoCapture:
         """
         if self._dialog_open:
             raise CameraStateError("カメラの設定画面を閉じてから操作してください。")
-
-    def _wait_for_stream(
-        self, reconnect_event: Event, deadline: Optional[float]
-    ) -> Optional[Tuple[_stream._Sink, int]]:
-        """自動再接続で使用可能なシンクが用意されるまで待つ。
-
-        接続中かつ self._sink が存在する場合は、残り時間を確認する前にシンクを返す。
-        シンクをまだ使用できない場合は _stream_changed.wait() で期限まで通知を待ち、
-        接続状態とシンクの有無を再確認する。
-
-        Args:
-            reconnect_event: 待機を開始した時点の再接続イベント。解放時に無効になる。
-            deadline: monotonic() と同じ時計で表した期限（秒）。None は無期限。
-
-        Returns:
-            使用するシンクと取得時点の再接続カウンター値の組。
-            利用可能なシンクがない状態で期限切れや復元用の設定の欠如を検出した場合、
-            または解放された場合は None。
-        """
-        with self._stream_changed:
-            while reconnect_event is self._reconnect_event:
-                generation = self._reconnect_generation
-                sink = self._sink
-                if sink is not None and self.is_connected:
-                    return sink, generation
-                if self._reconnect_state is None:
-                    break
-                remaining = None if deadline is None else deadline - monotonic()
-                if remaining is not None and remaining <= 0:
-                    break
-                self._stream_changed.wait(timeout=remaining)
-        return None
 
     @contextmanager
     def _camera_setting_change(self, setting: str, *, restart_stream: bool) -> Iterator[None]:
@@ -971,6 +875,102 @@ class MyVideoCapture:
                 raise CameraConnectionError(f"{setting}の変更後にカメラとの接続が切断されました。")
             if save_after_restart:
                 self._save_reconnect_state()
+
+    def _refresh_trigger_mode(self) -> bool:
+        """設定変更後のトリガー状態を読み直し、受信方式の変更を反映する。
+
+        ソフトウェアトリガー用の受信キューが必要か以前の判定と比較する。
+        必要性が変化したときだけ撮影を停止し、self._sink を None にする。
+        呼び出し側は戻り値が True の場合に、新しい受信方式で撮影を開始する。
+
+        Returns:
+            受信方式が変わり、新しいストリームの開始が必要なら True。
+
+        Raises:
+            ic4.IC4Exception: トリガー設定の取得や撮影の停止に失敗した場合。
+        """
+        enabled = _properties.detect_software_trigger(self._grabber.device_property_map)
+        if enabled == self._software_trigger:
+            return False
+        # restart_stream=True の場合は書き込み前に停止済み。
+        if self._sink is not None and self._grabber.is_streaming:
+            self._grabber.stream_stop()
+        self._sink = None
+        self._software_trigger = enabled
+        return True
+
+    def _available_output_formats(self, source_format: Optional[ic4.PixelFormat]) -> Tuple[str, ...]:
+        """カメラが送信する画像から read() が返せる画素形式を求める。
+
+        Args:
+            source_format: カメラが IC4 へ送信する画像の画素形式。IC4 が識別できない場合は None。
+
+        Returns:
+            read() が返せる画素形式名のタプル。カメラが送信する画素形式が不明なら、
+            シンクが設定されている場合は現在の出力形式のみ、シンクがなければ空のタプル。
+        """
+        current = self._output_format if self._sink is not None else None
+        return _image.list_available_output_formats(source_format, current)
+
+    def _apply_flip(self, requested_flips: Dict[str, bool]) -> None:
+        """カメラ側で可能な反転を適用し、画像取得時に反転する軸を更新する。
+
+        カメラ側の機能で反転できない場合に備え、反転が必要な NumPy 配列の軸を
+        _software_flip_axes に保持する。配列の変換時にこの情報を使う。
+
+        Args:
+            requested_flips: ReverseX（左右）と ReverseY（上下）のうち、変更する軸と反転の有無。
+                指定しなかった軸は現在の設定を維持する。
+
+        Raises:
+            ic4.IC4Exception: 反転プロパティの設定などに失敗した場合。
+        """
+        self._software_flip_axes = _properties.apply_flip(
+            self._grabber.device_property_map, self._software_flip_axes, requested_flips
+        )
+
+    @_translate_camera_errors
+    def _run_property_dialog(self) -> None:
+        """ダイアログを表示し、終了後に設定保存または保留中の解放を行う。
+
+        表示中にも画像やカメラの識別情報・撮影設定を取得できるよう _lock を保持せずに
+        IC4 のダイアログを開く。IC4 による一時的なストリームの停止・再開を許可する。
+        ダイアログの終了処理では _lock を取得して表示中フラグを解除し、
+        解放要求があればデバイスを閉じる。正常終了して接続中ならトリガー設定を確認し、
+        必要に応じてストリームを再開して、再接続用の識別情報と撮影設定を更新する。
+        ダイアログの表示や表示後の設定更新で SDK エラーが発生した場合、
+        接続を失っていればその例外を抑制する。最後に自動再接続が有効ならワーカーに通知する。
+
+        Raises:
+            CameraError: 接続中にダイアログの表示、撮影の再開、再接続用の識別情報や撮影設定の保存などに
+                失敗した場合。
+        """
+        dialog_closed = False
+        try:
+            ic4.Dialogs.grabber_device_properties(
+                self._grabber, parent=0, flags=ic4.PropertyDialogFlags.ALLOW_STREAM_RESTART
+            )
+            dialog_closed = True
+        except ic4.IC4Exception:
+            if self.is_connected:
+                raise
+        finally:
+            with self._lock:
+                self._dialog_open = False
+                try:
+                    if self._released:
+                        self._close_device()
+                    elif dialog_closed and self.is_connected:
+                        try:
+                            if self._refresh_trigger_mode():
+                                self._start_stream()
+                            self._save_reconnect_state()
+                        except ic4.IC4Exception:
+                            if self.is_connected:
+                                raise
+                finally:
+                    if self._reconnect_event is not None:
+                        self._reconnect_event.set()
 
     def _start_stream(self, requested_output_format: Optional[ic4.PixelFormat] = None) -> None:
         """指定形式で撮影を開始し、新しいシンクを画像取得側に通知する。
