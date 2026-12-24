@@ -128,7 +128,7 @@ class _TriggerSink(ic4.QueueSink):
 _Sink = Union[ic4.SnapSink, _TriggerSink]
 
 
-def create_sink(pixel_format: ic4.PixelFormat, use_trigger_queue: bool) -> _Sink:
+def _create_sink(pixel_format: ic4.PixelFormat, use_trigger_queue: bool) -> _Sink:
     """撮影方式と要求画素形式に合う画像受信用シンクを生成する。
 
     Args:
@@ -168,7 +168,7 @@ def setup_stream(
     Raises:
         ic4.IC4Exception: ストリームを開始できないか、指定の形式へ変換できない場合。
     """
-    sink = create_sink(output_format, use_trigger_queue)
+    sink = _create_sink(output_format, use_trigger_queue)
     try:
         grabber.stream_setup(sink)
     except ic4.IC4Exception as error:
@@ -179,7 +179,7 @@ def setup_stream(
             raise
         if "Mono8" not in _image.list_available_output_formats(source_format, current=None):
             raise
-        sink = create_sink(ic4.PixelFormat.Mono8, use_trigger_queue)
+        sink = _create_sink(ic4.PixelFormat.Mono8, use_trigger_queue)
         grabber.stream_setup(sink)
         return sink, True
     return sink, False
